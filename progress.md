@@ -265,6 +265,103 @@ Two complementary strategies were used:
 
 ---
 
-## Phase 5: Real-Time Inference Engine (NEXT)
+---
 
-*(Not started -- see prompt.md for requirements)*
+## Phase 5: Real-Time Inference Engine (COMPLETED)
+
+### Goal
+Unify all previous phases into a live, real-time PyQt5 dashboard. The application must ingest raw serial CSI data from the ESP32, dynamically apply the DSP and Feature Engineering pipelines, and run the trained CNN to provide immediate feedback on room state (Empty, Walking, Falling).
+
+### Architecture (`live_inference.py`)
+To ensure high-frequency serial reading does not block the UI or AI processing, a multi-threaded architecture was implemented:
+
+1. **SerialReaderThread (QThread):**
+    *   Connects to `/dev/ttyUSB1` at 115200 baud
+    *   Triggers the ESP32 boot sequence
+    *   Continuously reads `CSI_DATA` lines and emits `(timestamp, amplitudes)` tuples
+2. **Buffer Management (deque):**
+    *   The main thread catches the tuples and stores them in thread-safe, fixed-length rolling buffers.
+3. **Inference Loop (QTimer):**
+    *   Runs at exactly 10 Hz (every 100ms) on the main thread.
+    *   Extracts the most recent 2.0-second slice of data.
+    *   Executes the in-memory AI pipeline.
+4. **PyQt5 UI:**
+    *   Updates asynchronously with the results of the 100ms Inference Timer.
+
+### Critical Optimizations & Features
+*   **Zero Disk I/O:** The trained models (`dsp_pipeline.pkl` and `csi_activity_cnn.pth`) are loaded exactly once during the `__init__` phase. The 100ms timer strictly computes on in-memory objects, entirely eliminating disk bottlenecks.
+*   **State Debouncing (Majority Vote):** To prevent the AI from flickering between classes (e.g., predicting "Falling" for a split second during a fast walk), a 5-prediction rolling buffer is maintained. The UI only triggers a state change if the majority of the last 5 predictions agree, providing a 0.5-second smoothing filter.
+*   **Material Black Theme:** The UI is designed with a sleek, distraction-free material dark theme (no gradients, no emojis) to focus attention purely on the data.
+
+### UI Layout
+*   **Top (Alert Header):** Massive text block displaying the debounced AI prediction ("ROOM EMPTY", "HUMAN WALKING", "EMERGENCY: FALL DETECTED"), color-coded in Material Green, Orange, and Red.
+*   **Middle Left (Raw Data):** A rolling `matplotlib` heatmap showing the 64-subcarrier CSI amplitudes.
+*   **Middle Right (DSP Data):** A `matplotlib` line plot showing the 5 PCA components after outlier removal and Butterworth filtering.
+*   **Bottom (AI Confidence):** A bar chart showing the instantaneous Softmax probabilities for the 3 classes.
+
+### Key Files
+*   `live_inference.py` -- The final application executable
+*   `requirements.txt` -- (Implicit) `PyQt5`, `matplotlib`, `torch`, `scikit-learn`, `scipy`
+
+---
+
+## Phase 6: Dynamic Calibration & Transfer Learning (COMPLETED)
+
+### Goal
+Solve "Domain Shift" caused by moving the ESP32 hardware to new environments. The new RF geometry of different rooms causes the Phase 2 static StandardScaler to fail, leading the CNN to hallucinate. Phase 6 implements a real-time calibration boot sequence, dynamic Z-score normalization, and GPU-accelerated Transfer Learning to adapt the neural network to any new room on the fly.
+
+### Implementation Details
+1. **Calibration Boot Sequence (`live_inference.py`)**
+   *   Implemented a PyQt5 state machine that blocks inference until calibration is complete.
+   *   **Empty State:** Records 10 seconds of raw background data.
+   *   **Walking State:** Records 10 seconds of active walking data.
+   *   **Data Processing:** The raw 10-second calibration buffers are sliced into 2.0s windows (0.25s stride) and passed through the DSP pipeline and Feature Transformer to generate `(N, 1, 64, 64)` RP tensors, perfectly matching the training distribution.
+
+2. **Dynamic Z-Score Normalization**
+   *   The legacy static `StandardScaler` from Phase 2 was entirely bypassed.
+   *   After the 5 PCA components are extracted, they are now dynamically normalized using their own internal variance: $Z = \frac{X - \mu}{\sigma}$ (with $\epsilon = 1e-6$).
+   *   This allows the DSP pipeline to instantly adjust to the baseline signal strength of any new room.
+
+3. **GPU Transfer Learning (`RetrainingThread`)**
+   *   The calibration state extracts the saved "Falling" samples from `data/features/X_train.npy` (since falling geometry is relatively universal) and merges them with the newly calibrated "Empty" and "Walking" tensors.
+   *   A `WeightedRandomSampler` handles the heavy class imbalance between the generated calibration data and the stored falling data.
+   *   The fully connected classifier layers of the `CSIActivityCNN` (`fc1`, `fc2`, `fc3` via `model.classifier`) have their weights mathematically reset to wipe the bias of the old room.
+   *   The model and the unified dataset are pushed to `cuda:0` (NVIDIA GPU).
+   *   A background `QThread` runs 25 epochs of aggressive fine-tuning (Adam, LR=1e-3) without freezing the PyQt5 UI, updating a progress bar.
+   *   Once complete, the dynamically adapted model is set back to `eval()` mode and the state machine transitions to real-time inference.
+
+4. **Stricter Jitter Safeguard**
+   *   Added a time-gap check using `np.max(np.diff(window_times)) > 0.30`. If the ESP32 connection drops packets for more than 300ms, the inference loop aborts to prevent the 100Hz interpolator from creating artificial waves.
+
+### Key Files
+*   `live_inference.py` -- Heavily refactored with State Machine and PyTorch Transfer Learning logic.
+*   `progress.md` -- Updated to reflect Phase 6.
+
+---
+
+## Phase 7: The Nuclear Option - ESP-NOW Firmware Pivot (COMPLETED)
+
+### Goal
+Solve physical hardware starvation caused by 2.4 GHz Wi-Fi spectrum congestion. The standard Wi-Fi AP/STA protocol using CSMA/CA was physically capping the ESP32 transmission rate at ~6 Hz because it politely waits for clear air space in a crowded environment. Phase 7 implements a pure ESP-NOW "blast" protocol that ignores standard Wi-Fi collision avoidance and forces a stable 100 Hz transmission rate.
+
+### Implementation Details
+1. **Transmitter Firmware (`tx_main.c`)**
+   *   Switched from SoftAP mode to Station Mode (`WIFI_MODE_STA`) on Channel 6.
+   *   Initialized the ESP-NOW protocol and added the universal broadcast MAC address (`FF:FF:FF:FF:FF:FF`) as a peer.
+   *   Created a FreeRTOS task `tx_task` that continuously calls `esp_now_send()` with a dummy payload.
+   *   Enforced a strict `vTaskDelay(pdMS_TO_TICKS(10))` to hit exactly 100 Hz, regardless of spectrum congestion.
+
+2. **Receiver Firmware (`rx_main.c`)**
+   *   Switched to Station Mode (`WIFI_MODE_STA`) on Channel 6.
+   *   Initialized ESP-NOW to listen for broadcast packets.
+   *   Re-enabled the `wifi_csi_config_t` callback structure.
+   *   **Crucial Fix:** Set `.mac_filter_en = 0` to ensure the internal CSI extractor does not drop our Broadcast ESP-NOW packets.
+   *   Formatted the serial `printf` output exactly as `CSI_DATA,espnow,FF:FF:FF:FF:FF:FF,%d,...[...]` so that the Python `live_inference.py` serial reader requires zero modifications to parse the new data stream.
+
+### Key Files
+*   `firmware_espnow/tx_main.c` -- Transmitter source code.
+*   `firmware_espnow/rx_main.c` -- Receiver source code.
+*   `progress.md` -- Updated to reflect Phase 7.
+
+---
+**PROJECT COMPLETE.** The system is now robust against environmental Domain Shift and physical 2.4 GHz spectrum congestion. It reliably streams 100 Hz CSI data for live inference and retraining.

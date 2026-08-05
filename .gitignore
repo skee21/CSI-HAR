@@ -26,3 +26,8 @@ prompt.md
 .vscode/
 .idea/
 .DS_Store
+build 
+
+# ESP-IDF
+build/
+sdkconfig
