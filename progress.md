@@ -119,6 +119,152 @@ The `CSIDenoisePipeline` class in `dsp_pipeline.py` executes these stages in ord
 
 ---
 
-## Phase 3: Spatial-Temporal Feature Engineering (NEXT)
+## Phase 3: Spatial-Temporal Feature Engineering (COMPLETED)
+
+### Goal
+Convert the cleaned 1D time-series PCA component data from Phase 2 into 2D Recurrence Plot (RP) images suitable for CNN classification. Each RP encodes the temporal dynamics of the signal as a symmetric distance matrix, where periodic motion (walking) produces checkered/block patterns and chaotic motion (falling) produces asymmetric burst patterns.
+
+### Methodology: Recurrence Plots
+STFT was considered but rejected because Phase 2's 5 Hz low-pass filter limits the usable bandwidth, yielding spectrograms with insufficient texture for classification. Recurrence Plots were chosen because:
+*   They naturally handle multi-dimensional inputs (our 5 PCA components) by computing distances in 5D state space
+*   They capture periodicity (walking = repeating diagonal bands) vs. chaos (falling = sudden cross-shaped bursts) in a geometry that CNNs can learn
+*   They produce inherently symmetric matrices with rich texture even at low frequency bandwidths
+
+### Pipeline (per window)
+1. **Sliding Window:** Slice the `(N, 5)` stream into `(200, 5)` windows (2.0s at 100 Hz) with a stride of 25 samples (0.25s)
+2. **Recurrence Plot:** Compute pairwise Euclidean distance matrix via `scipy.spatial.distance.pdist` + `squareform` -> `(200, 200)`
+3. **Resize:** Downsample to `(64, 64)` using `cv2.resize` with `INTER_AREA` interpolation
+4. **Normalize:** Min-max scale each RP independently to `[0, 1]`
+
+### Parameters
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| Window size | 200 samples (2.0s) | Captures a full walking stride cycle (1-2 Hz) |
+| Stride | 25 samples (0.25s) | 87.5% overlap for data augmentation |
+| Output size | 64x64 | Balances CNN input size vs. texture resolution |
+| Distance metric | Euclidean | Standard for multi-dimensional RP |
+| Normalization | Per-window min-max [0, 1] | Treats each RP as a grayscale image |
+
+### Output Dataset
+| Split | Windows | Shape | dtype |
+|-------|---------|-------|-------|
+| Full (X_all, y_all) | 968 | (968, 1, 64, 64) | float32 / int64 |
+| Train (X_train, y_train) | 774 | (774, 1, 64, 64) | float32 / int64 |
+| Test (X_test, y_test) | 194 | (194, 1, 64, 64) | float32 / int64 |
+
+*   Value range: [0.0, 1.0]
+*   NaN count: 0
+*   Inf count: 0
+*   Split: 80/20 stratified random (seed=42)
+
+### Class Distribution
+| Class | Label | Windows | Percentage |
+|-------|-------|---------|------------|
+| Empty | 0 | 451 | 46.6% |
+| Walking | 1 | 452 | 46.7% |
+| Falling | 2 | 65 | 6.7% |
+
+**Note on class imbalance:** Falling has significantly fewer windows (65 vs ~450) because our ESP32 "falling" recordings are only ~10s each and there is no IEEE "falling" data. This imbalance will need to be addressed in Phase 4 via class weighting or oversampling.
+
+### Visual Observations
+The Recurrence Plot images show clearly distinct geometric textures:
+*   **Empty:** Relatively uniform diagonal banding with small, scattered distance clusters -- the signal state evolves slowly with minimal change
+*   **Walking:** Prominent repeating block/checkered patterns along the diagonal and off-diagonal bands -- the cyclic stepping motion creates recurring similar states at regular intervals
+*   **Falling:** Cross-shaped or T-shaped bright bursts intersecting the diagonal -- the sudden fall event creates a sharp state transition that is dissimilar to all other time points, producing bright horizontal/vertical lines
+
+### Key Files
+*   `feature_engineering.py` -- `RecurrencePlotTransformer` class (reusable for Phase 5 live inference)
+*   `generate_features.py` -- CLI batch feature generator
+*   `data/features/X_train.npy`, `y_train.npy` -- Training set (774 windows)
+*   `data/features/X_test.npy`, `y_test.npy` -- Test set (194 windows)
+*   `data/features/X_all.npy`, `y_all.npy` -- Full dataset (968 windows)
+
+### Dependencies Added
+*   `opencv-python-headless` (cv2.resize for RP downsampling)
+
+---
+
+## Phase 4: Lightweight Deep Learning Architecture (COMPLETED)
+
+### Goal
+Design and train a lightweight CNN that classifies the 64x64 Recurrence Plot images from Phase 3 into 3 activity classes (Empty, Walking, Falling). The model must stay under 500k parameters for edge deployment and must effectively learn the minority "Falling" class despite severe class imbalance (6.7%).
+
+### Architecture: CSIActivityCNN
+```
+Input:  (B, 1, 64, 64) -- single-channel RP image
+
+Block 1: Conv2d(1->16, 3x3) -> BatchNorm -> ReLU -> MaxPool(2x2)   => (B, 16, 32, 32)
+Block 2: Conv2d(16->32, 3x3) -> BatchNorm -> ReLU -> MaxPool(2x2)  => (B, 32, 16, 16)
+Block 3: Conv2d(32->64, 3x3) -> BatchNorm -> ReLU -> MaxPool(2x2)  => (B, 64, 8, 8)
+Global Average Pooling: AdaptiveAvgPool2d(1)                        => (B, 64)
+Classifier: Dropout(0.3) -> FC(64->128) -> ReLU -> Dropout(0.3) -> FC(128->3)
+
+Output: (B, 3) -- raw logits
+```
+
+*   **Total Parameters:** 32,115 (well under the 500k limit)
+*   Global Average Pooling replaces Flatten, reducing the FC layer from 4,096 inputs to 64 inputs (saving ~516k parameters)
+*   All Conv layers use `bias=False` with BatchNorm to reduce parameters further
+
+### Class Imbalance Mitigation
+Two complementary strategies were used:
+
+1. **WeightedRandomSampler:** Each training batch is drawn with replacement, where each sample's probability is inversely proportional to its class frequency. This ensures the model sees roughly equal numbers of Empty, Walking, and Falling samples per epoch despite the 7:7:1 imbalance.
+
+2. **Weighted CrossEntropyLoss:** The loss function applies inverse-frequency class weights:
+    *   Empty: 0.335
+    *   Walking: 0.335
+    *   Falling: 2.329
+    This penalizes the model ~7x more heavily for misclassifying a Falling sample.
+
+### Training Configuration
+| Parameter | Value |
+|-----------|-------|
+| Optimizer | Adam |
+| Learning rate | 1e-3 (with ReduceLROnPlateau, factor=0.5, patience=7) |
+| Batch size | 32 |
+| Dropout | 0.3 |
+| Early stopping | Patience 15 epochs on validation loss |
+| Best epoch | 70 (early stopped at 85) |
+| Training time | 70.9s (CPU) |
+
+### Results
+| Metric | Value |
+|--------|-------|
+| Test Accuracy | 87.1% |
+| Test Loss | 0.2592 |
+| Macro Avg F1 | 0.851 |
+| Weighted Avg F1 | 0.872 |
+
+### Per-Class Performance
+| Class | Precision | Recall | F1-Score | Support |
+|-------|-----------|--------|----------|---------|
+| Empty | 0.925 | 0.822 | 0.871 | 90 |
+| Walking | 0.856 | 0.912 | 0.883 | 91 |
+| Falling | 0.706 | **0.923** | 0.800 | 13 |
+
+### Confusion Matrix
+```
+              Predicted:
+              empty  walking  falling
+  empty          74       13        3
+  walking         6       83        2
+  falling         0        1       12
+```
+
+**Key observation:** The Falling class achieved **92.3% recall** (12 out of 13 correctly detected) despite having only 52 training samples. This is critical for a safety application -- the model correctly detects nearly every fall event. The precision (70.6%) is lower due to some false positives from Empty/Walking being classified as Falling, but for a fall detection system, high recall is far more important than high precision.
+
+### Key Files
+*   `model.py` -- `CSIActivityCNN` class definition
+*   `train.py` -- Training loop with all imbalance mitigation, early stopping, and evaluation
+*   `models/csi_activity_cnn.pth` -- Best model weights (epoch 70)
+*   `models/training_info.txt` -- Training summary
+
+### Dependencies Added
+*   `torch` (PyTorch 2.13 CPU)
+
+---
+
+## Phase 5: Real-Time Inference Engine (NEXT)
 
 *(Not started -- see prompt.md for requirements)*
