@@ -2,6 +2,8 @@ import sys
 import time
 import serial
 import io
+import json
+import logging
 from pathlib import Path
 from collections import deque
 from datetime import datetime
@@ -12,7 +14,7 @@ from torch.utils.data import TensorDataset, DataLoader, WeightedRandomSampler
 
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QLabel, QTextEdit, QPushButton,
-                             QSplitter, QProgressBar)
+                             QSplitter, QProgressBar, QInputDialog)
 from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt
 from PyQt5.QtGui import QFont, QColor, QPalette, QTextCursor
 
@@ -51,6 +53,53 @@ STATE_INIT_WALK = 2
 STATE_RECORD_WALK = 3
 STATE_RETRAIN = 4
 STATE_INFERENCE = 5
+
+STATE_NAMES = {
+    STATE_INIT_EMPTY: 'INIT_EMPTY',
+    STATE_RECORD_EMPTY: 'RECORD_EMPTY',
+    STATE_INIT_WALK: 'INIT_WALK',
+    STATE_RECORD_WALK: 'RECORD_WALK',
+    STATE_RETRAIN: 'RETRAIN',
+    STATE_INFERENCE: 'INFERENCE',
+}
+
+
+def setup_logging():
+    """Configure persistent file logging for each session.
+
+    Creates a timestamped log file in the ``logs/`` directory at the project
+    root.  A console StreamHandler is also attached so messages continue to
+    appear in stdout as before.
+    """
+    log_dir = Path(__file__).parent / 'logs'
+    log_dir.mkdir(exist_ok=True)
+
+    session_ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    log_file = log_dir / f'session_{session_ts}.log'
+
+    logger = logging.getLogger('csi_har')
+    logger.setLevel(logging.DEBUG)
+
+    # Prevent duplicate handlers on re-import
+    if not logger.handlers:
+        # File handler -- captures everything
+        fh = logging.FileHandler(log_file, encoding='utf-8')
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(logging.Formatter(
+            '%(asctime)s | %(levelname)-8s | %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S'
+        ))
+        logger.addHandler(fh)
+
+        # Console handler -- INFO and above
+        ch = logging.StreamHandler(sys.stdout)
+        ch.setLevel(logging.INFO)
+        ch.setFormatter(logging.Formatter('[%(asctime)s] %(message)s',
+                                          datefmt='%H:%M:%S'))
+        logger.addHandler(ch)
+
+    logger.info(f'Session log file: {log_file}')
+    return logger, log_file
 
 
 def parse_csi(csi_line: str):
@@ -218,19 +267,28 @@ class RetrainingThread(QThread):
 
 
 class Dashboard(QMainWindow):
-    def __init__(self):
+    def __init__(self, calib_duration=120):
         super().__init__()
         self.setWindowTitle("CSI Activity Recognition - Live Inference")
         self.resize(1400, 900)
         
         self.apply_theme()
         
+        # Persistent logging
+        self.logger, self.log_file = setup_logging()
+        self.session_start_time = time.time()
+
+        # Calibration duration (seconds) -- configurable via CLI or GUI prompt
+        self._cli_calib_duration = max(1, int(calib_duration))
+        self.calib_duration = self._cli_calib_duration
+
         # State Machine Buffers
         self.time_buffer = deque(maxlen=300)
         self.amp_buffer = deque(maxlen=300)
         self.prediction_buffer = deque(maxlen=DEBOUNCE_BUFFER_SIZE)
         self.packet_count = 0
         self.inference_count = 0
+        self.inference_latencies = []
         
         # Calibration State
         self.state = STATE_INIT_EMPTY
@@ -239,6 +297,7 @@ class Dashboard(QMainWindow):
         self.calib_amps = []
         self.empty_images = None
         self.walk_images = None
+        self._calib_prompted = False
         
         self.log_buffer = [] 
         self._load_log("Application starting...")
@@ -259,17 +318,45 @@ class Dashboard(QMainWindow):
         self.inference_timer.timeout.connect(self.run_state_machine)
         self.inference_timer.start(INFERENCE_INTERVAL_MS)
 
-    def _load_log(self, msg):
+        # Prompt for calibration duration after the UI has rendered
+        QTimer.singleShot(100, self.ask_calibration_duration)
+
+    def ask_calibration_duration(self):
+        """Show a dialog asking the user for calibration recording duration."""
+        if self._calib_prompted:
+            return
+        self._calib_prompted = True
+        duration, ok = QInputDialog.getInt(
+            self,
+            "Calibration Setup",
+            "Enter Calibration Duration (seconds):",
+            value=self._cli_calib_duration,
+            min=1,
+            max=600,
+        )
+        if ok:
+            self.calib_duration = max(1, duration)
+        else:
+            self.calib_duration = self._cli_calib_duration
+        self.append_log(f"Calibration duration set to {self.calib_duration}s")
+
+    def _load_log(self, msg, level=logging.INFO):
         ts = datetime.now().strftime("%H:%M:%S")
         formatted = f"[{ts}] {msg}"
-        print(formatted)
+        if hasattr(self, 'logger'):
+            self.logger.log(level, msg)
+        else:
+            print(formatted)
         if self.log_buffer is not None:
             self.log_buffer.append(formatted)
 
-    def append_log(self, msg):
+    def append_log(self, msg, level=logging.INFO):
         ts = datetime.now().strftime("%H:%M:%S")
         formatted = f"[{ts}] {msg}"
-        print(formatted)
+        if hasattr(self, 'logger'):
+            self.logger.log(level, msg)
+        else:
+            print(formatted)
         if hasattr(self, 'log_terminal'):
             self.log_terminal.append(formatted)
             cursor = self.log_terminal.textCursor()
@@ -316,7 +403,7 @@ class Dashboard(QMainWindow):
             self.model.eval()
             self._load_log("All models loaded into memory successfully.")
         except Exception as e:
-            self._load_log(f"FATAL: Error loading models: {e}")
+            self._load_log(f"FATAL: Error loading models: {e}", logging.CRITICAL)
             sys.exit(1)
 
     def init_ui(self):
@@ -434,7 +521,7 @@ class Dashboard(QMainWindow):
             self.calib_amps.append(amps)
 
     def extract_features(self, times, amps):
-        """Processes 10s of calibration data into (N, 1, 64, 64) tensor"""
+        """Processes calibration data into (N, 1, 64, 64) RP tensor."""
         times = np.array(times)
         amps = np.array(amps)
         images = []
@@ -494,16 +581,18 @@ class Dashboard(QMainWindow):
                 self.state_start_time = now
                 
         elif self.state == STATE_RECORD_EMPTY:
-            left = 10 - int(elapsed)
+            left = self.calib_duration - int(elapsed)
             self.update_alert(f"RECORDING EMPTY BASELINE... {left}s left", text_color="#4CAF50")
-            if elapsed >= 10:
+            if elapsed >= self.calib_duration:
                 if len(self.calib_amps) == 0:
                     self.update_alert("ERROR: 0 PACKETS RECEIVED! RESTARTING CALIBRATION...", text_color="#F44336")
+                    self.append_log("CALIBRATION RETRY: 0 packets during empty recording", logging.WARNING)
                     self.state = STATE_INIT_EMPTY
                     self.state_start_time = now
                     return
                 self.empty_images = self.extract_features(self.calib_times, self.calib_amps)
                 self.append_log(f"Extracted {len(self.empty_images)} Empty images.")
+                self.append_log(f"STATE TRANSITION: RECORD_EMPTY -> INIT_WALK", logging.DEBUG)
                 self.state = STATE_INIT_WALK
                 self.state_start_time = now
                 
@@ -517,16 +606,18 @@ class Dashboard(QMainWindow):
                 self.state_start_time = now
                 
         elif self.state == STATE_RECORD_WALK:
-            left = 10 - int(elapsed)
+            left = self.calib_duration - int(elapsed)
             self.update_alert(f"RECORDING WALKING DATA... {left}s left", text_color="#FF9800")
-            if elapsed >= 10:
+            if elapsed >= self.calib_duration:
                 if len(self.calib_amps) == 0:
                     self.update_alert("ERROR: 0 PACKETS RECEIVED! RESTARTING CALIBRATION...", text_color="#F44336")
+                    self.append_log("CALIBRATION RETRY: 0 packets during walk recording", logging.WARNING)
                     self.state = STATE_INIT_EMPTY
                     self.state_start_time = now
                     return
                 self.walk_images = self.extract_features(self.calib_times, self.calib_amps)
                 self.append_log(f"Extracted {len(self.walk_images)} Walking images.")
+                self.append_log(f"STATE TRANSITION: RECORD_WALK -> RETRAIN", logging.DEBUG)
                 self.state = STATE_RETRAIN
                 self.state_start_time = now
                 
@@ -624,7 +715,7 @@ class Dashboard(QMainWindow):
                 pca_features = np.vstack([pca_features, padding])
                 
         except Exception as e:
-            self.append_log(f"[DSP] Error: {e}")
+            self.append_log(f"[DSP] Error: {e}", logging.ERROR)
             return
             
         try:
@@ -637,7 +728,7 @@ class Dashboard(QMainWindow):
                 images[:1], dtype=torch.float32
             ).to(self.device)
         except Exception as e:
-            self.append_log(f"[FEATURE] Error: {e}")
+            self.append_log(f"[FEATURE] Error: {e}", logging.ERROR)
             return
             
         with torch.no_grad():
@@ -650,6 +741,17 @@ class Dashboard(QMainWindow):
         debounced_pred = int(np.argmax(votes))
         
         self.inference_count += 1
+
+        # Log every inference to file (DEBUG), display only milestones in UI
+        infer_data = {
+            'n': self.inference_count,
+            'raw': LABEL_NAMES[pred_idx],
+            'debounced': LABEL_NAMES[debounced_pred],
+            'probs': [round(float(p), 4) for p in probs],
+            'pkts': self.packet_count,
+        }
+        self.logger.debug(f"INFERENCE {json.dumps(infer_data)}")
+
         if self.inference_count <= 3 or self.inference_count % 50 == 0:
             self.append_log(
                 f"[INFER] #{self.inference_count} | "
@@ -670,11 +772,411 @@ class Dashboard(QMainWindow):
 
     def closeEvent(self, event):
         self.serial_thread.stop()
+        uptime = time.time() - self.session_start_time
+        summary = {
+            'total_packets': self.packet_count,
+            'total_inferences': self.inference_count,
+            'uptime_seconds': round(uptime, 1),
+            'final_state': STATE_NAMES.get(self.state, 'UNKNOWN'),
+        }
+        self.logger.info(f"SESSION SUMMARY {json.dumps(summary)}")
+        self.logger.info('Session ended.')
         event.accept()
 
 
 if __name__ == '__main__':
-    app = QApplication(sys.argv)
-    window = Dashboard()
-    window.show()
-    sys.exit(app.exec_())
+    import argparse
+
+    parser = argparse.ArgumentParser(description='CSI-HAR Live Inference')
+    parser.add_argument('--headless', action='store_true',
+                        help='Run in terminal-only mode (no PyQt5 GUI)')
+    parser.add_argument('--duration', type=int, default=0,
+                        help='Headless: stop after N seconds of inference (0=unlimited)')
+    parser.add_argument('--calib-duration', type=int, default=120,
+                        help='Calibration recording duration in seconds (default: 120)')
+    cli_args = parser.parse_args()
+    calib_dur = max(1, cli_args.calib_duration)
+
+    if cli_args.headless:
+        # ── Headless Mode ──────────────────────────────────────────────
+        import signal
+        import threading
+
+        logger, log_file = setup_logging()
+        logger.info('=== HEADLESS MODE ===')
+
+        base_dir = Path(__file__).parent
+
+        # Load models
+        logger.info('Loading DSP Pipeline...')
+        dsp_pipeline = CSIDenoisePipeline.load(base_dir / 'models' / 'dsp_pipeline.pkl')
+        dsp_pipeline.cutoff_hz = 2.5
+
+        logger.info('Loading Feature Transformer...')
+        rp_transformer = RecurrencePlotTransformer(window_size=200, stride=200, output_size=64)
+
+        logger.info('Loading CNN Model...')
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        model = CSIActivityCNN(num_classes=3)
+        model.load_state_dict(torch.load(
+            base_dir / 'models' / 'csi_activity_cnn.pth',
+            map_location='cpu', weights_only=True
+        ))
+        model.to(device)
+        model.eval()
+        logger.info(f'All models loaded. Device: {device}')
+
+        # Shared buffers
+        time_buffer = deque(maxlen=300)
+        amp_buffer = deque(maxlen=300)
+        calib_times = []
+        calib_amps = []
+        recording = [False]
+        running = [True]
+        packet_count = [0]
+
+        def serial_reader():
+            """Background thread: read serial CSI data."""
+            try:
+                ser = serial.Serial(SERIAL_PORT_RX, BAUD_RATE, timeout=1.0)
+                ser.dtr = False
+                ser.rts = False
+                logger.info(f'[SERIAL] Opened RX {SERIAL_PORT_RX}')
+                time.sleep(2.0)
+                ser.reset_input_buffer()
+
+                # Reset TX
+                try:
+                    logger.info(f'[SERIAL] Resetting TX on {SERIAL_PORT_TX}...')
+                    tx = serial.Serial(SERIAL_PORT_TX, BAUD_RATE, timeout=0)
+                    tx.dtr = False
+                    tx.rts = False
+                    time.sleep(1.5)
+                    tx.close()
+                    logger.info('[SERIAL] TX reset done.')
+                    time.sleep(1.0)
+                except serial.SerialException as e:
+                    logger.warning(f'[SERIAL] TX warning: {e}')
+
+                ser.reset_input_buffer()
+                logger.info('[SERIAL] Listening for CSI data...')
+
+                while running[0]:
+                    line = ser.readline().decode('utf-8', errors='ignore').strip()
+                    if line.startswith('CSI_DATA'):
+                        amps = parse_csi(line)
+                        if amps is not None:
+                            if len(amps) > NUM_SUBCARRIERS:
+                                amps = amps[:NUM_SUBCARRIERS]
+                            elif len(amps) < NUM_SUBCARRIERS:
+                                amps = np.pad(amps, (0, NUM_SUBCARRIERS - len(amps)))
+                            ts = time.time()
+                            time_buffer.append(ts)
+                            amp_buffer.append(amps)
+                            packet_count[0] += 1
+                            if recording[0]:
+                                calib_times.append(ts)
+                                calib_amps.append(amps)
+                            pc = packet_count[0]
+                            if pc <= 3 or pc % 100 == 0:
+                                logger.info(f'[SERIAL] CSI packet #{pc}: {len(amps)} subcarriers')
+            except Exception as e:
+                logger.error(f'[SERIAL] Fatal: {e}')
+            finally:
+                if 'ser' in dir() and ser.is_open:
+                    ser.close()
+
+        def extract_features(times_list, amps_list):
+            """Identical to Dashboard.extract_features but standalone."""
+            times_arr = np.array(times_list)
+            amps_arr = np.array(amps_list)
+            images = []
+            t_start = times_arr[0]
+            t_end = times_arr[-1]
+            t_curr = t_start
+            while t_curr + WINDOW_SECONDS <= t_end:
+                mask = (times_arr >= t_curr) & (times_arr < t_curr + WINDOW_SECONDS)
+                w_t = times_arr[mask]
+                w_a = amps_arr[mask]
+                if len(w_t) >= 10:
+                    rel = w_t - w_t[0]
+                    filt, _ = dsp_pipeline.preprocess(w_a, rel)
+                    pca_feat = dsp_pipeline.pca.transform(filt)
+                    std_c = np.clip(np.std(pca_feat, axis=0), a_min=1.0, a_max=None)
+                    pca_feat = (pca_feat - np.mean(pca_feat, axis=0)) / std_c
+                    target = int(WINDOW_SECONDS * dsp_pipeline.target_fs)
+                    if pca_feat.shape[0] > target:
+                        pca_feat = pca_feat[-target:]
+                    elif pca_feat.shape[0] < target:
+                        pad = np.tile(pca_feat[-1], (target - pca_feat.shape[0], 1))
+                        pca_feat = np.vstack([pca_feat, pad])
+                    rp, _ = rp_transformer.transform(pca_feat)
+                    if rp.shape[0] > 0:
+                        images.append(rp[0])
+                t_curr += STRIDE_SECONDS
+            return np.array(images)
+
+        # Start serial thread
+        reader_thread = threading.Thread(target=serial_reader, daemon=True)
+        reader_thread.start()
+
+        # Handle Ctrl+C
+        def signal_handler(sig, frame):
+            running[0] = False
+        signal.signal(signal.SIGINT, signal_handler)
+
+        # ── State Machine (blocking loop) ──────────────────────────────
+        state = STATE_INIT_EMPTY
+        state_start = time.time()
+        prediction_buffer = deque(maxlen=DEBOUNCE_BUFFER_SIZE)
+        inference_count = 0
+        session_start = time.time()
+
+        print('\n' + '=' * 60)
+        print('  CSI-HAR HEADLESS INFERENCE')
+        print(f'  Calibration duration: {calib_dur}s per phase')
+        print('=' * 60)
+
+        try:
+            while running[0]:
+                now = time.time()
+                elapsed = now - state_start
+
+                if state == STATE_INIT_EMPTY:
+                    left = max(0, 5 - int(elapsed))
+                    print(f'\r  CALIBRATION: Leave the room. Recording in {left}s...   ',
+                          end='', flush=True)
+                    if elapsed >= 5:
+                        print()
+                        calib_times.clear()
+                        calib_amps.clear()
+                        recording[0] = True
+                        state = STATE_RECORD_EMPTY
+                        state_start = now
+                        logger.info('STATE -> RECORD_EMPTY')
+
+                elif state == STATE_RECORD_EMPTY:
+                    left = max(0, calib_dur - int(elapsed))
+                    print(f'\r  RECORDING EMPTY BASELINE... {left}s left  '
+                          f'[{len(calib_amps)} pkts]   ', end='', flush=True)
+                    if elapsed >= calib_dur:
+                        print()
+                        recording[0] = False
+                        if len(calib_amps) == 0:
+                            logger.warning('0 packets during empty recording! Retrying.')
+                            print('  ERROR: 0 packets received. Restarting calibration.')
+                            state = STATE_INIT_EMPTY
+                            state_start = now
+                            continue
+                        empty_images = extract_features(calib_times, calib_amps)
+                        logger.info(f'Extracted {len(empty_images)} Empty images.')
+                        print(f'  Extracted {len(empty_images)} Empty images.')
+                        state = STATE_INIT_WALK
+                        state_start = now
+
+                elif state == STATE_INIT_WALK:
+                    left = max(0, 5 - int(elapsed))
+                    print(f'\r  CALIBRATION: Start walking. Recording in {left}s...   ',
+                          end='', flush=True)
+                    if elapsed >= 5:
+                        print()
+                        calib_times.clear()
+                        calib_amps.clear()
+                        recording[0] = True
+                        state = STATE_RECORD_WALK
+                        state_start = now
+                        logger.info('STATE -> RECORD_WALK')
+
+                elif state == STATE_RECORD_WALK:
+                    left = max(0, calib_dur - int(elapsed))
+                    print(f'\r  RECORDING WALKING DATA... {left}s left  '
+                          f'[{len(calib_amps)} pkts]   ', end='', flush=True)
+                    if elapsed >= calib_dur:
+                        print()
+                        recording[0] = False
+                        if len(calib_amps) == 0:
+                            logger.warning('0 packets during walk recording! Retrying.')
+                            print('  ERROR: 0 packets received. Restarting calibration.')
+                            state = STATE_INIT_EMPTY
+                            state_start = now
+                            continue
+                        walk_images = extract_features(calib_times, calib_amps)
+                        logger.info(f'Extracted {len(walk_images)} Walking images.')
+                        print(f'  Extracted {len(walk_images)} Walking images.')
+                        state = STATE_RETRAIN
+                        state_start = now
+
+                elif state == STATE_RETRAIN:
+                    print('  FINE-TUNING NEURAL NETWORK...')
+                    logger.info('STATE -> RETRAIN')
+                    try:
+                        X_train = np.load(base_dir / 'data' / 'features' / 'X_train.npy')
+                        y_train = np.load(base_dir / 'data' / 'features' / 'y_train.npy')
+                        falling_images = X_train[y_train == 2]
+
+                        X_all = np.vstack([empty_images, walk_images, falling_images])
+                        y_all = np.concatenate([
+                            np.zeros(len(empty_images), dtype=np.int64),
+                            np.ones(len(walk_images), dtype=np.int64),
+                            np.full(len(falling_images), 2, dtype=np.int64),
+                        ])
+                        logger.info(f'Merged: {len(empty_images)} Empty, '
+                                    f'{len(walk_images)} Walk, {len(falling_images)} Fall')
+
+                        class_counts = np.bincount(y_all, minlength=3)
+                        weights = 1.0 / np.maximum(class_counts, 1)
+                        sample_weights = weights[y_all]
+                        sampler = WeightedRandomSampler(
+                            weights=sample_weights, num_samples=len(sample_weights),
+                            replacement=True)
+
+                        dataset = TensorDataset(
+                            torch.tensor(X_all, dtype=torch.float32),
+                            torch.tensor(y_all, dtype=torch.long))
+                        dataloader = DataLoader(dataset, batch_size=32, sampler=sampler)
+
+                        for module in model.classifier:
+                            if isinstance(module, nn.Linear):
+                                module.reset_parameters()
+
+                        model.to(device)
+                        model.train()
+                        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+                        criterion = nn.CrossEntropyLoss()
+
+                        for epoch in range(25):
+                            for bx, by in dataloader:
+                                bx, by = bx.to(device), by.to(device)
+                                optimizer.zero_grad()
+                                loss = criterion(model(bx), by)
+                                loss.backward()
+                                optimizer.step()
+                            print(f'    Epoch {epoch+1}/25  loss={loss.item():.4f}')
+                            logger.info(f'Retrain epoch {epoch+1}/25 loss={loss.item():.4f}')
+
+                        model.eval()
+                        logger.info('Transfer Learning Complete!')
+                        print('  Transfer Learning Complete!')
+                    except Exception as e:
+                        logger.error(f'Retraining error: {e}')
+                        print(f'  RETRAINING ERROR: {e}')
+
+                    state = STATE_INFERENCE
+                    state_start = now
+                    logger.info('STATE -> INFERENCE')
+                    print('\n  LIVE INFERENCE STARTED')
+                    print('  ' + '-' * 50)
+
+                elif state == STATE_INFERENCE:
+                    # Check duration limit
+                    if cli_args.duration > 0:
+                        infer_elapsed = now - state_start
+                        if infer_elapsed >= cli_args.duration:
+                            logger.info(f'Duration limit ({cli_args.duration}s) reached.')
+                            print(f'\n  Duration limit ({cli_args.duration}s) reached.')
+                            break
+
+                    if len(time_buffer) < 2:
+                        time.sleep(0.1)
+                        continue
+
+                    times = np.array(time_buffer)
+                    duration = times[-1] - times[0]
+                    if duration < WINDOW_SECONDS:
+                        time.sleep(0.1)
+                        continue
+
+                    cutoff = times[-1] - WINDOW_SECONDS
+                    valid = np.where(times >= cutoff)[0]
+                    if len(valid) < 10:
+                        time.sleep(0.1)
+                        continue
+
+                    w_times = times[valid]
+                    if np.max(np.diff(w_times)) > 0.50:
+                        time.sleep(0.1)
+                        continue
+
+                    amp_list = list(amp_buffer)
+                    w_amps = np.array([amp_list[i] for i in valid])
+
+                    try:
+                        rel = w_times - w_times[0]
+                        filt, _ = dsp_pipeline.preprocess(w_amps, rel)
+                        pca_feat = dsp_pipeline.pca.transform(filt)
+                        std_c = np.clip(np.std(pca_feat, axis=0), a_min=1.0, a_max=None)
+                        pca_feat = (pca_feat - np.mean(pca_feat, axis=0)) / std_c
+                        target = int(WINDOW_SECONDS * dsp_pipeline.target_fs)
+                        if pca_feat.shape[0] > target:
+                            pca_feat = pca_feat[-target:]
+                        elif pca_feat.shape[0] < target:
+                            pad = np.tile(pca_feat[-1], (target - pca_feat.shape[0], 1))
+                            pca_feat = np.vstack([pca_feat, pad])
+                    except Exception as e:
+                        logger.error(f'DSP error: {e}')
+                        time.sleep(0.1)
+                        continue
+
+                    try:
+                        imgs, _ = rp_transformer.transform(pca_feat)
+                        if imgs.shape[0] < 1:
+                            time.sleep(0.1)
+                            continue
+                        tensor_in = torch.tensor(imgs[:1], dtype=torch.float32).to(device)
+                    except Exception as e:
+                        logger.error(f'Feature error: {e}')
+                        time.sleep(0.1)
+                        continue
+
+                    with torch.no_grad():
+                        logits = model(tensor_in)
+                        probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
+                        pred_idx = int(np.argmax(probs))
+
+                    prediction_buffer.append(pred_idx)
+                    votes = np.bincount(list(prediction_buffer), minlength=3)
+                    debounced = int(np.argmax(votes))
+                    inference_count += 1
+
+                    infer_data = {
+                        'n': inference_count,
+                        'raw': LABEL_NAMES[pred_idx],
+                        'debounced': LABEL_NAMES[debounced],
+                        'probs': [round(float(p), 4) for p in probs],
+                        'pkts': packet_count[0],
+                    }
+                    logger.debug(f'INFERENCE {json.dumps(infer_data)}')
+
+                    if inference_count <= 5 or inference_count % 20 == 0:
+                        label = LABEL_NAMES[debounced]
+                        print(f'  [{inference_count:>5d}] {label:<10s} | '
+                              f'raw={LABEL_NAMES[pred_idx]:<10s} | '
+                              f'P=[{probs[0]:.2f}, {probs[1]:.2f}, {probs[2]:.2f}] | '
+                              f'pkts={packet_count[0]}')
+
+                    time.sleep(0.1)
+
+                time.sleep(0.05)
+
+        except KeyboardInterrupt:
+            pass
+
+        running[0] = False
+        uptime = time.time() - session_start
+        summary = {
+            'total_packets': packet_count[0],
+            'total_inferences': inference_count,
+            'uptime_seconds': round(uptime, 1),
+            'final_state': STATE_NAMES.get(state, 'UNKNOWN'),
+        }
+        logger.info(f'SESSION SUMMARY {json.dumps(summary)}')
+        logger.info('Session ended.')
+        print(f'\n  Session Summary: {json.dumps(summary, indent=2)}')
+        print(f'  Log file: {log_file}')
+
+    else:
+        # ── GUI Mode ───────────────────────────────────────────────────
+        app = QApplication(sys.argv)
+        window = Dashboard(calib_duration=calib_dur)
+        window.show()
+        sys.exit(app.exec_())

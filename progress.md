@@ -364,4 +364,45 @@ Solve physical hardware starvation caused by 2.4 GHz Wi-Fi spectrum congestion. 
 *   `progress.md` -- Updated to reflect Phase 7.
 
 ---
-**PROJECT COMPLETE.** The system is now robust against environmental Domain Shift and physical 2.4 GHz spectrum congestion. It reliably streams 100 Hz CSI data for live inference and retraining.
+
+## Phase 8: Logging, Metrics, Headless Mode & Dynamic Calibration (COMPLETED)
+
+### Goal
+Add full system observability via persistent logging, generate publication-quality metric visualizations, enable headless (terminal-only) execution for edge deployment, and make calibration duration dynamically configurable.
+
+### Implementation Details
+
+1. **Persistent Logging System**
+   *   Integrated the standard Python `logging` module into `live_inference.py`.
+   *   Each session creates a timestamped log file in `logs/session_YYYYMMDD_HHMMSS.log`.
+   *   Uses a dual-handler architecture: `FileHandler` captures all DEBUG-level data (including every inference prediction as structured JSON), while `StreamHandler` shows INFO-level messages in the GUI terminal / stdout.
+   *   Session summaries (total packets, inferences, final state, uptime) are logged on application exit.
+
+2. **Headless Execution Mode**
+   *   Added `--headless` CLI flag to `live_inference.py` that bypasses PyQt5 entirely.
+   *   Runs the identical multithreaded serial reading, calibration state machine, 25-epoch transfer learning, and DSP inference pipeline purely in the terminal.
+   *   Added `--duration N` flag to auto-stop after N seconds of inference (useful for automated testing).
+   *   Outputs real-time probability vectors, prediction labels, and packet counts directly to stdout.
+
+3. **Metric Persistence & Visualization**
+   *   Modified `train.py` to persist per-epoch training history to `models/training_history.json` and test-set softmax probabilities to `models/test_probabilities.npz`.
+   *   Created `visualize_metrics.py` to generate five publication-quality dark-themed charts:
+       1. **Training Curves** -- Loss and Accuracy over epochs with early stopping annotation.
+       2. **ROC Curves** -- One-vs-Rest per class with AUC scores.
+       3. **Normalized Confusion Matrix** -- Row-normalized heatmap with raw counts.
+       4. **Ablation Study** -- Real end-to-end retraining (5 variants) comparing pipeline component contributions.
+       5. **Calibration Improvement** -- Domain shift simulation showing before/after recalibration accuracy.
+
+4. **Dynamic Calibration Duration**
+   *   Replaced hardcoded 10-second calibration recording windows with a configurable `--calib-duration` CLI argument (default: 120 seconds).
+   *   In GUI mode, a `QInputDialog` prompt appears after the dashboard renders (via `QTimer.singleShot`) to let the user choose the duration interactively.
+   *   Calibration data buffers (`calib_times`, `calib_amps`) are unbounded `list` objects to safely store ~12,000 packets at 120s x 100 Hz.
+
+### Key Files
+*   `live_inference.py` -- Added logging, headless mode, dynamic calibration.
+*   `train.py` -- Added JSON/NPZ metric persistence.
+*   `visualize_metrics.py` -- New script for automated chart generation.
+*   `progress.md` -- Updated to reflect Phase 8.
+
+---
+**PROJECT COMPLETE.** The system is robust against environmental Domain Shift, physical 2.4 GHz spectrum congestion, and now fully observable via comprehensive logging, metric generation, and headless edge deployment.

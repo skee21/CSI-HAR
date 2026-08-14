@@ -88,5 +88,13 @@ Upon launching, the UI will present a mandatory Calibration Sequence. Follow the
 3. The system will briefly freeze as it triggers the GPU to fine-tune the CNN weights to your specific room's geometry.
 4. **Live Inference:** The dashboard will appear, plotting live CSI heatmaps, PCA curves, and real-time AI predictions.
 
+### 4. Headless Mode & Logging
+For edge deployment or remote monitoring, run the system without the GUI:
+```bash
+python live_inference.py --headless
+```
+- This executes the identical calibration, transfer learning, and inference pipelines entirely within the terminal.
+- **Logging:** Whether in GUI or Headless mode, every session automatically logs precise JSON metadata (hardware events, state transitions, model predictions) to the `logs/` directory for full observability and auditing.
+
 ---
 *For a detailed chronological log of the engineering hurdles solved—such as defeating 2.4 GHz Wi-Fi spectrum congestion and isolating high-frequency hardware interrupts—please read the full [Progress Log](file:///home/skee/esp/csi_processing/progress.md).*

@@ -1,0 +1,32 @@
+[
+  {
+    "name": "Full Pipeline (Baseline)",
+    "accuracy": 0.7948717948717948,
+    "macro_f1": 0.7949055775142732,
+    "falling_recall": 0.7692307692307693
+  },
+  {
+    "name": "Without Hampel Filter",
+    "accuracy": 0.6153846153846154,
+    "macro_f1": 0.5350889350889351,
+    "falling_recall": 0.7692307692307693
+  },
+  {
+    "name": "Without Butterworth Filter",
+    "accuracy": 0.7435897435897436,
+    "macro_f1": 0.6894257703081234,
+    "falling_recall": 0.23076923076923078
+  },
+  {
+    "name": "PCA: 2 Components",
+    "accuracy": 0.7948717948717948,
+    "macro_f1": 0.7854282765737874,
+    "falling_recall": 1.0
+  },
+  {
+    "name": "Without WeightedSampler",
+    "accuracy": 0.8974358974358975,
+    "macro_f1": 0.8965570124990414,
+    "falling_recall": 0.9230769230769231
+  }
+]

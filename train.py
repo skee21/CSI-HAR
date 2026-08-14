@@ -13,6 +13,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from pathlib import Path
 
@@ -235,6 +236,7 @@ def main():
     print(f"{'='*70}")
 
     t0 = time.time()
+    epoch_history = []
 
     for epoch in range(1, args.epochs + 1):
         # --- Train ---
@@ -287,6 +289,15 @@ def main():
                   f"{val_loss:>10.4f}  {val_acc:>8.1%}  {current_lr:>10.6f}  "
                   f"{status}")
 
+        epoch_history.append({
+            'epoch': epoch,
+            'train_loss': round(train_loss, 6),
+            'train_acc': round(train_acc, 6),
+            'val_loss': round(val_loss, 6),
+            'val_acc': round(val_acc, 6),
+            'lr': current_lr,
+        })
+
         if patience_counter >= args.patience:
             print(f"\nEarly stopping at epoch {epoch} "
                   f"(best epoch: {best_epoch}, best val loss: {best_val_loss:.4f})")
@@ -294,6 +305,12 @@ def main():
 
     elapsed = time.time() - t0
     print(f"\nTraining completed in {elapsed:.1f}s")
+
+    # Save per-epoch history
+    history_path = models_dir / 'training_history.json'
+    with open(history_path, 'w') as f:
+        json.dump(epoch_history, f, indent=2)
+    print(f"  Training history saved to: {history_path}")
 
     # ------------------------------------------------------------------
     # Final evaluation on best model
@@ -339,6 +356,28 @@ def main():
         f.write(f"Training time: {elapsed:.1f}s\n")
         f.write(f"\nClassification Report:\n{report}\n")
         f.write(f"\nConfusion Matrix:\n{cm}\n")
+
+    # Save test set probabilities for ROC curves
+    # Re-evaluate to get softmax probabilities
+    all_probs = []
+    all_test_labels = []
+    model.eval()
+    with torch.no_grad():
+        for X_batch, y_batch in test_loader:
+            X_batch = X_batch.to(device)
+            logits = model(X_batch)
+            probs_batch = torch.softmax(logits, dim=1).cpu().numpy()
+            all_probs.append(probs_batch)
+            all_test_labels.append(y_batch.numpy())
+    all_probs = np.concatenate(all_probs)
+    all_test_labels = np.concatenate(all_test_labels)
+
+    probs_path = models_dir / 'test_probabilities.npz'
+    np.savez(probs_path,
+             probabilities=all_probs,
+             labels=all_test_labels,
+             predictions=preds)
+    print(f"  Test probabilities saved to: {probs_path}")
 
     print(f"\n  Model saved to: {best_model_path}")
     print(f"  Training info:  {info_path}")
