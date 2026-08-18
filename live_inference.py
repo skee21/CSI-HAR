@@ -39,12 +39,14 @@ STRIDE_SECONDS = 0.25
 INFERENCE_INTERVAL_MS = 100
 DEBOUNCE_BUFFER_SIZE = 5
 
-LABEL_NAMES = ['EMPTY', 'WALKING', 'FALLING']
+LABEL_NAMES = ['EMPTY', 'WALKING']
 COLORS = {
     'EMPTY': '#4CAF50',    # Material Green
     'WALKING': '#FF9800',  # Material Orange
-    'FALLING': '#F44336'   # Material Red
 }
+
+# Confidence threshold: Walking is only predicted if prob > this value
+WALKING_CONFIDENCE_THRESHOLD = 0.75
 
 # State Machine
 STATE_INIT_EMPTY = 0
@@ -191,34 +193,25 @@ class RetrainingThread(QThread):
     progress = pyqtSignal(str)
     finished_training = pyqtSignal()
 
-    def __init__(self, model, empty_images, walk_images, base_dir, parent=None):
+    def __init__(self, model, empty_images, walk_images, parent=None):
         super().__init__(parent)
         self.model = model
         self.empty_images = empty_images
         self.walk_images = walk_images
-        self.base_dir = base_dir
 
     def run(self):
-        self.progress.emit("Loading Phase 3 Falling Data...")
+        self.progress.emit("Building binary calibration dataset...")
         try:
-            X_train = np.load(self.base_dir / 'data' / 'features' / 'X_train.npy')
-            y_train = np.load(self.base_dir / 'data' / 'features' / 'y_train.npy')
+            self.progress.emit(f"Merged: {len(self.empty_images)} Empty, {len(self.walk_images)} Walk")
             
-            # Extract only the FALLING (2) class
-            falling_mask = (y_train == 2)
-            falling_images = X_train[falling_mask]
-            
-            self.progress.emit(f"Merged: {len(self.empty_images)} Empty, {len(self.walk_images)} Walk, {len(falling_images)} Fall")
-            
-            X_all = np.vstack([self.empty_images, self.walk_images, falling_images])
+            X_all = np.vstack([self.empty_images, self.walk_images])
             y_all = np.concatenate([
                 np.zeros(len(self.empty_images), dtype=np.int64),
                 np.ones(len(self.walk_images), dtype=np.int64),
-                np.full(len(falling_images), 2, dtype=np.int64)
             ])
             
             # Weighted Random Sampler
-            class_counts = np.bincount(y_all, minlength=3)
+            class_counts = np.bincount(y_all, minlength=2)
             weights = 1.0 / np.maximum(class_counts, 1)
             sample_weights = weights[y_all]
             sampler = WeightedRandomSampler(
@@ -243,7 +236,11 @@ class RetrainingThread(QThread):
             self.model.train()
             
             optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-3)
-            criterion = nn.CrossEntropyLoss()
+            # Empty bias: penalize errors on Empty (label 0) 2.5x more,
+            # forcing the model to default to Empty unless highly confident
+            criterion = nn.CrossEntropyLoss(
+                weight=torch.tensor([2.5, 1.0]).to(device)
+            )
             
             epochs = 25
             for epoch in range(epochs):
@@ -312,13 +309,12 @@ class Dashboard(QMainWindow):
         self.serial_thread = SerialReaderThread(SERIAL_PORT_RX, SERIAL_PORT_TX, BAUD_RATE)
         self.serial_thread.new_data.connect(self.on_new_data)
         self.serial_thread.log_message.connect(self.append_log)
-        self.serial_thread.start()
         
         self.inference_timer = QTimer()
         self.inference_timer.timeout.connect(self.run_state_machine)
-        self.inference_timer.start(INFERENCE_INTERVAL_MS)
 
-        # Prompt for calibration duration after the UI has rendered
+        # Prompt for calibration duration after the UI has rendered;
+        # serial thread and state machine start ONLY after the user confirms.
         QTimer.singleShot(100, self.ask_calibration_duration)
 
     def ask_calibration_duration(self):
@@ -339,6 +335,11 @@ class Dashboard(QMainWindow):
         else:
             self.calib_duration = self._cli_calib_duration
         self.append_log(f"Calibration duration set to {self.calib_duration}s")
+
+        # Now start hardware and state machine
+        self.state_start_time = time.time()
+        self.serial_thread.start()
+        self.inference_timer.start(INFERENCE_INTERVAL_MS)
 
     def _load_log(self, msg, level=logging.INFO):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -393,7 +394,7 @@ class Dashboard(QMainWindow):
             
             self._load_log("Loading CNN Model...")
             self.device = torch.device('cuda:0')
-            self.model = CSIActivityCNN(num_classes=3)
+            self.model = CSIActivityCNN(num_classes=2)
             self.model.load_state_dict(torch.load(
                 self.base_dir / 'models' / 'csi_activity_cnn.pth',
                 map_location='cpu', weights_only=True
@@ -458,8 +459,8 @@ class Dashboard(QMainWindow):
         self.canvas_bar = FigureCanvas(self.fig_bar)
         self.ax_bar = self.fig_bar.add_subplot(111)
         self.bars = self.ax_bar.bar(
-            LABEL_NAMES, [0, 0, 0], 
-            color=[COLORS['EMPTY'], COLORS['WALKING'], COLORS['FALLING']]
+            LABEL_NAMES, [0, 0], 
+            color=[COLORS['EMPTY'], COLORS['WALKING']]
         )
         self.ax_bar.set_ylim(0, 1.0)
         self.ax_bar.set_ylabel("Probability", color='white', fontsize=9)
@@ -624,7 +625,7 @@ class Dashboard(QMainWindow):
                 # Start Retraining
                 self.update_alert("FINE-TUNING NEURAL NETWORK ON NEW ENVIRONMENT...", text_color="#9C27B0")
                 self.retrain_thread = RetrainingThread(
-                    self.model, self.empty_images, self.walk_images, self.base_dir
+                    self.model, self.empty_images, self.walk_images
                 )
                 self.retrain_thread.progress.connect(self.on_retrain_progress)
                 self.retrain_thread.finished_training.connect(self.on_retrain_finished)
@@ -734,10 +735,14 @@ class Dashboard(QMainWindow):
         with torch.no_grad():
             logits = self.model(tensor_input)
             probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
-            pred_idx = int(np.argmax(probs))
+            # Confidence thresholding: only predict Walking if prob > 0.75
+            if probs[1] > WALKING_CONFIDENCE_THRESHOLD:
+                pred_idx = 1
+            else:
+                pred_idx = 0
             
         self.prediction_buffer.append(pred_idx)
-        votes = np.bincount(list(self.prediction_buffer), minlength=3)
+        votes = np.bincount(list(self.prediction_buffer), minlength=2)
         debounced_pred = int(np.argmax(votes))
         
         self.inference_count += 1
@@ -757,15 +762,13 @@ class Dashboard(QMainWindow):
                 f"[INFER] #{self.inference_count} | "
                 f"raw={LABEL_NAMES[pred_idx]} | "
                 f"debounced={LABEL_NAMES[debounced_pred]} | "
-                f"probs=[{probs[0]:.2f}, {probs[1]:.2f}, {probs[2]:.2f}] | "
+                f"probs=[{probs[0]:.2f}, {probs[1]:.2f}] | "
                 f"pkts={self.packet_count}"
             )
         
         label = LABEL_NAMES[debounced_pred]
         color = COLORS[label]
         text = f"ROOM {label}" if label == 'EMPTY' else f"HUMAN {label}"
-        if label == 'FALLING':
-            text = "EMERGENCY: FALL DETECTED"
         self.update_alert(text, text_color=color)
             
         self.update_ui_plots(window_amps, pca_features, probs)
@@ -817,7 +820,7 @@ if __name__ == '__main__':
 
         logger.info('Loading CNN Model...')
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        model = CSIActivityCNN(num_classes=3)
+        model = CSIActivityCNN(num_classes=2)
         model.load_state_dict(torch.load(
             base_dir / 'models' / 'csi_activity_cnn.pth',
             map_location='cpu', weights_only=True
@@ -1010,20 +1013,15 @@ if __name__ == '__main__':
                     print('  FINE-TUNING NEURAL NETWORK...')
                     logger.info('STATE -> RETRAIN')
                     try:
-                        X_train = np.load(base_dir / 'data' / 'features' / 'X_train.npy')
-                        y_train = np.load(base_dir / 'data' / 'features' / 'y_train.npy')
-                        falling_images = X_train[y_train == 2]
-
-                        X_all = np.vstack([empty_images, walk_images, falling_images])
+                        X_all = np.vstack([empty_images, walk_images])
                         y_all = np.concatenate([
                             np.zeros(len(empty_images), dtype=np.int64),
                             np.ones(len(walk_images), dtype=np.int64),
-                            np.full(len(falling_images), 2, dtype=np.int64),
                         ])
                         logger.info(f'Merged: {len(empty_images)} Empty, '
-                                    f'{len(walk_images)} Walk, {len(falling_images)} Fall')
+                                    f'{len(walk_images)} Walk')
 
-                        class_counts = np.bincount(y_all, minlength=3)
+                        class_counts = np.bincount(y_all, minlength=2)
                         weights = 1.0 / np.maximum(class_counts, 1)
                         sample_weights = weights[y_all]
                         sampler = WeightedRandomSampler(
@@ -1042,7 +1040,10 @@ if __name__ == '__main__':
                         model.to(device)
                         model.train()
                         optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-                        criterion = nn.CrossEntropyLoss()
+                        # Empty bias: penalize errors on Empty (label 0) 2.5x more
+                        criterion = nn.CrossEntropyLoss(
+                            weight=torch.tensor([2.5, 1.0]).to(device)
+                        )
 
                         for epoch in range(25):
                             for bx, by in dataloader:
@@ -1131,10 +1132,14 @@ if __name__ == '__main__':
                     with torch.no_grad():
                         logits = model(tensor_in)
                         probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
-                        pred_idx = int(np.argmax(probs))
+                        # Confidence thresholding: only predict Walking if prob > 0.75
+                        if probs[1] > WALKING_CONFIDENCE_THRESHOLD:
+                            pred_idx = 1
+                        else:
+                            pred_idx = 0
 
                     prediction_buffer.append(pred_idx)
-                    votes = np.bincount(list(prediction_buffer), minlength=3)
+                    votes = np.bincount(list(prediction_buffer), minlength=2)
                     debounced = int(np.argmax(votes))
                     inference_count += 1
 
@@ -1151,7 +1156,7 @@ if __name__ == '__main__':
                         label = LABEL_NAMES[debounced]
                         print(f'  [{inference_count:>5d}] {label:<10s} | '
                               f'raw={LABEL_NAMES[pred_idx]:<10s} | '
-                              f'P=[{probs[0]:.2f}, {probs[1]:.2f}, {probs[2]:.2f}] | '
+                              f'P=[{probs[0]:.2f}, {probs[1]:.2f}] | '
                               f'pkts={packet_count[0]}')
 
                     time.sleep(0.1)

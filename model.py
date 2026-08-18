@@ -1,20 +1,20 @@
 """Phase 4: Lightweight Deep Learning Architecture for CSI Activity Recognition.
 
 A custom, efficient 2D-CNN designed for classifying 64x64 Recurrence Plot
-images into three activity classes: Empty (0), Walking (1), Falling (2).
+images into two activity classes: Empty (0), Walking (1).
 
 Architecture:
     Input:  (batch, 1, 64, 64) -- single-channel RP image
     Conv blocks: 3 layers (16 -> 32 -> 64 channels) with BatchNorm + ReLU + MaxPool
-    Classifier: GlobalAvgPool -> Dropout -> FC(64, 128) -> ReLU -> Dropout -> FC(128, 3)
-    Output: (batch, 3) -- raw logits for 3 classes
+    Classifier: GlobalAvgPool -> Dropout -> FC(64, 128) -> ReLU -> Dropout -> FC(128, 2)
+    Output: (batch, 2) -- raw logits for 2 classes
 
 Target: < 500k total parameters for edge deployment (Raspberry Pi / ESP32-S3).
 
 Usage:
     from model import CSIActivityCNN, count_parameters
 
-    model = CSIActivityCNN(num_classes=3, dropout=0.3)
+    model = CSIActivityCNN(num_classes=2, dropout=0.3)
     print(f"Parameters: {count_parameters(model):,}")
     logits = model(torch.randn(1, 1, 64, 64))
 """
@@ -30,12 +30,12 @@ class CSIActivityCNN(nn.Module):
     Parameters
     ----------
     num_classes : int
-        Number of output classes (default: 3).
+        Number of output classes (default: 2).
     dropout : float
         Dropout probability for regularization (default: 0.3).
     """
 
-    def __init__(self, num_classes: int = 3, dropout: float = 0.3):
+    def __init__(self, num_classes: int = 2, dropout: float = 0.3):
         super().__init__()
 
         # ----------------------------------------------------------
@@ -111,7 +111,7 @@ def count_parameters(model: nn.Module) -> int:
 
 # Quick sanity check when run directly
 if __name__ == '__main__':
-    model = CSIActivityCNN(num_classes=3, dropout=0.3)
+    model = CSIActivityCNN(num_classes=2, dropout=0.3)
     total = count_parameters(model)
     print(f"CSIActivityCNN")
     print(f"  Total parameters: {total:,}")

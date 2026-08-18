@@ -72,7 +72,7 @@ def main():
                         rolling_std = np.std(recent_window)
                         
                         # Threshold logic (Adjust this 3.0 threshold based on your room's baseline)
-                        status = "🚨 MOTION DETECTED" if rolling_std > 3.0 else "Still"
+                        status = "MOTION DETECTED" if rolling_std > 3.0 else "Still"
                         
                         # Print to terminal every 5 packets so it's readable
                         if packet_count % 5 == 0:

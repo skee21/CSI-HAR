@@ -37,13 +37,12 @@ REPORTS_DIR = BASE_DIR / 'reports'
 DATA_DIR = BASE_DIR / 'data'
 FEATURES_DIR = DATA_DIR / 'features'
 
-LABEL_NAMES = ['Empty', 'Walking', 'Falling']
+LABEL_NAMES = ['Empty', 'Walking']
 COLORS = {
     'Empty': '#4CAF50',
     'Walking': '#FF9800',
-    'Falling': '#F44336',
 }
-ACCENT_COLORS = ['#4CAF50', '#FF9800', '#F44336', '#2196F3', '#9C27B0']
+ACCENT_COLORS = ['#4CAF50', '#FF9800', '#2196F3', '#9C27B0']
 
 
 def apply_dark_style():
@@ -131,7 +130,7 @@ def plot_roc_curves(probs_path: Path, output_path: Path):
     data = np.load(probs_path)
     probs = data['probabilities']
     labels = data['labels']
-    n_classes = probs.shape[1]
+    n_classes = min(probs.shape[1], len(LABEL_NAMES))
 
     fig, ax = plt.subplots(figsize=(8, 8))
     fig.suptitle('ROC Curves (One-vs-Rest)', fontsize=18, fontweight='bold')
@@ -281,7 +280,7 @@ def run_ablation_study(output_path: Path):
         results.append(result)
         print(f"      -> Acc={result['accuracy']:.1%}  "
               f"F1={result['macro_f1']:.3f}  "
-              f"Fall Recall={result['falling_recall']:.1%}")
+              f"Walk Recall={result['walking_recall']:.1%}")
 
     _plot_ablation_chart(results, output_path)
 
@@ -298,6 +297,14 @@ def _run_ablation_from_features(output_path: Path):
     X_test = np.load(FEATURES_DIR / 'X_test.npy')
     y_test = np.load(FEATURES_DIR / 'y_test.npy')
 
+    # Filter out falling class (label == 2)
+    mask = y_train != 2
+    X_train = X_train[mask]
+    y_train = y_train[mask]
+    mask = y_test != 2
+    X_test = X_test[mask]
+    y_test = y_test[mask]
+
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
     configs = [
@@ -313,7 +320,7 @@ def _run_ablation_from_features(output_path: Path):
         print(f"    Training: {cfg['name']}...")
         dropout = cfg.get('dropout', 0.3)
 
-        model = CSIActivityCNN(num_classes=3, dropout=dropout).to(device)
+        model = CSIActivityCNN(num_classes=2, dropout=dropout).to(device)
         X_tr = torch.tensor(X_train, dtype=torch.float32)
         y_tr = torch.tensor(y_train, dtype=torch.long)
         X_te = torch.tensor(X_test, dtype=torch.float32)
@@ -323,7 +330,7 @@ def _run_ablation_from_features(output_path: Path):
         test_ds = TensorDataset(X_te, y_te)
 
         if cfg['weighted_sampler']:
-            counts = np.bincount(y_train, minlength=3).astype(float)
+            counts = np.bincount(y_train, minlength=2).astype(float)
             counts = np.maximum(counts, 1.0)
             sw = torch.tensor(1.0 / counts[y_train], dtype=torch.float64)
             sampler = WeightedRandomSampler(sw, len(sw), replacement=True)
@@ -332,10 +339,10 @@ def _run_ablation_from_features(output_path: Path):
             train_loader = DataLoader(train_ds, batch_size=32, shuffle=True)
 
         if cfg['weighted_loss']:
-            counts = np.bincount(y_train, minlength=3).astype(float)
+            counts = np.bincount(y_train, minlength=2).astype(float)
             counts = np.maximum(counts, 1.0)
             inv = 1.0 / counts
-            w = inv / inv.sum() * 3
+            w = inv / inv.sum() * 2
             criterion = nn.CrossEntropyLoss(weight=torch.tensor(w, dtype=torch.float32).to(device))
         else:
             criterion = nn.CrossEntropyLoss()
@@ -367,17 +374,16 @@ def _run_ablation_from_features(output_path: Path):
 
         acc = accuracy_score(all_labels, all_preds)
         f1 = f1_score(all_labels, all_preds, average='macro', zero_division=0)
-        fall_mask = all_labels == 2
-        fall_recall = recall_score(all_labels, all_preds, labels=[2], average=None,
-                                   zero_division=0)[0] if fall_mask.sum() > 0 else 0.0
+        walk_recall = recall_score(all_labels, all_preds, labels=[1], average=None,
+                                   zero_division=0)[0]
 
         results.append({
             'name': cfg['name'],
             'accuracy': acc,
             'macro_f1': f1,
-            'falling_recall': fall_recall,
+            'walking_recall': walk_recall,
         })
-        print(f"      -> Acc={acc:.1%}  F1={f1:.3f}  Fall Recall={fall_recall:.1%}")
+        print(f"      -> Acc={acc:.1%}  F1={f1:.3f}  Walk Recall={walk_recall:.1%}")
 
     _plot_ablation_chart(results, output_path)
 
@@ -413,8 +419,6 @@ def _train_ablation_variant(cfg: dict, cleaned_files: list) -> dict:
             label = 0
         elif 'walking' in fname:
             label = 1
-        elif 'falling' in fname:
-            label = 2
         else:
             continue
 
@@ -476,7 +480,7 @@ def _train_ablation_variant(cfg: dict, cleaned_files: list) -> dict:
     )
 
     # Train model
-    model = CSIActivityCNN(num_classes=3, dropout=0.3).to(device)
+    model = CSIActivityCNN(num_classes=2, dropout=0.3).to(device)
     X_tr = torch.tensor(X_train, dtype=torch.float32)
     y_tr = torch.tensor(y_train, dtype=torch.long)
     X_te = torch.tensor(X_test, dtype=torch.float32)
@@ -486,7 +490,7 @@ def _train_ablation_variant(cfg: dict, cleaned_files: list) -> dict:
     test_ds = TensorDataset(X_te, y_te)
 
     if cfg['weighted_sampler']:
-        counts = np.bincount(y_train, minlength=3).astype(float)
+        counts = np.bincount(y_train, minlength=2).astype(float)
         counts = np.maximum(counts, 1.0)
         sw = torch.tensor(1.0 / counts[y_train], dtype=torch.float64)
         sampler = WeightedRandomSampler(sw, len(sw), replacement=True)
@@ -494,10 +498,10 @@ def _train_ablation_variant(cfg: dict, cleaned_files: list) -> dict:
     else:
         train_loader = DataLoader(train_ds, batch_size=32, shuffle=True)
 
-    counts = np.bincount(y_train, minlength=3).astype(float)
+    counts = np.bincount(y_train, minlength=2).astype(float)
     counts = np.maximum(counts, 1.0)
     inv = 1.0 / counts
-    w = inv / inv.sum() * 3
+    w = inv / inv.sum() * 2
     criterion = nn.CrossEntropyLoss(weight=torch.tensor(w, dtype=torch.float32).to(device))
     test_loader = DataLoader(test_ds, batch_size=32, shuffle=False)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
@@ -525,15 +529,14 @@ def _train_ablation_variant(cfg: dict, cleaned_files: list) -> dict:
 
     acc = accuracy_score(all_labels_arr, all_preds)
     f1 = f1_score(all_labels_arr, all_preds, average='macro', zero_division=0)
-    fall_mask = all_labels_arr == 2
-    fall_recall = recall_score(all_labels_arr, all_preds, labels=[2], average=None,
-                               zero_division=0)[0] if fall_mask.sum() > 0 else 0.0
+    walk_recall = recall_score(all_labels_arr, all_preds, labels=[1], average=None,
+                               zero_division=0)[0]
 
     return {
         'name': cfg['name'],
         'accuracy': acc,
         'macro_f1': f1,
-        'falling_recall': fall_recall,
+        'walking_recall': walk_recall,
     }
 
 
@@ -542,7 +545,7 @@ def _plot_ablation_chart(results: list, output_path: Path):
     names = [r['name'] for r in results]
     accs = [r['accuracy'] * 100 for r in results]
     f1s = [r['macro_f1'] * 100 for r in results]
-    recalls = [r['falling_recall'] * 100 for r in results]
+    recalls = [r['walking_recall'] * 100 for r in results]
 
     x = np.arange(len(names))
     width = 0.25
@@ -552,7 +555,7 @@ def _plot_ablation_chart(results: list, output_path: Path):
 
     bars1 = ax.bar(x - width, accs, width, label='Accuracy', color='#2196F3', edgecolor='#1976D2')
     bars2 = ax.bar(x, f1s, width, label='Macro F1', color='#FF9800', edgecolor='#F57C00')
-    bars3 = ax.bar(x + width, recalls, width, label='Falling Recall', color='#F44336', edgecolor='#D32F2F')
+    bars3 = ax.bar(x + width, recalls, width, label='Walking Recall', color='#F44336', edgecolor='#D32F2F')
 
     # Value labels on bars
     for bars in [bars1, bars2, bars3]:
@@ -592,7 +595,7 @@ def run_calibration_study(output_path: Path):
     """Simulate domain shift between session1 (10cm) and session2 (100cm).
 
     - Before: Train on session1, test on session2 (no recalibration)
-    - After:  Train on session2's own calibration data + falling, test on session2
+    - After:  Train on session2's own calibration data, test on session2
     """
     import torch
     import torch.nn as nn
@@ -620,8 +623,6 @@ def run_calibration_study(output_path: Path):
                 label = 0
             elif 'walking' in fname:
                 label = 1
-            elif 'falling' in fname:
-                label = 2
             else:
                 continue
 
@@ -660,13 +661,13 @@ def run_calibration_study(output_path: Path):
         return
 
     def train_and_eval(X_train, y_train, X_test, y_test, epochs=70):
-        model = CSIActivityCNN(num_classes=3, dropout=0.3).to(device)
+        model = CSIActivityCNN(num_classes=2, dropout=0.3).to(device)
         X_tr = torch.tensor(X_train, dtype=torch.float32)
         y_tr = torch.tensor(y_train, dtype=torch.long)
         X_te = torch.tensor(X_test, dtype=torch.float32)
         y_te = torch.tensor(y_test, dtype=torch.long)
 
-        counts = np.bincount(y_train, minlength=3).astype(float)
+        counts = np.bincount(y_train, minlength=2).astype(float)
         counts = np.maximum(counts, 1.0)
         sw = torch.tensor(1.0 / counts[y_train], dtype=torch.float64)
         sampler = WeightedRandomSampler(sw, len(sw), replacement=True)
@@ -677,7 +678,7 @@ def run_calibration_study(output_path: Path):
         test_loader = DataLoader(test_ds, batch_size=32, shuffle=False)
 
         inv = 1.0 / counts
-        w = inv / inv.sum() * 3
+        w = inv / inv.sum() * 2
         criterion = nn.CrossEntropyLoss(weight=torch.tensor(w, dtype=torch.float32).to(device))
         optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
 
@@ -705,11 +706,7 @@ def run_calibration_study(output_path: Path):
 
     # After calibration: train on session2 data, test on session2 (leave-one-out style)
     print("    Training on Session 2 (100cm) calibration data...")
-    # Use falling from session1 + empty/walking from session2 (simulating calibration)
-    fall_mask_s1 = y_s1 == 2
-    ew_mask_s2 = y_s2 != 2
-    X_calib = np.vstack([X_s2[ew_mask_s2], X_s1[fall_mask_s1]])
-    y_calib = np.concatenate([y_s2[ew_mask_s2], y_s1[fall_mask_s1]])
+    X_calib, y_calib = X_s2, y_s2
     acc_after_s2 = train_and_eval(X_calib, y_calib, X_s2, y_s2)
     print(f"      After calibration:  {acc_after_s2:.1%}")
 

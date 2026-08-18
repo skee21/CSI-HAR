@@ -1,10 +1,10 @@
 {
   "Room A (10cm)": {
-    "before": 48.0,
-    "after": 48.0
+    "before": 50.0,
+    "after": 50.0
   },
   "Room B (100cm)": {
-    "before": 26.5,
-    "after": 65.3
+    "before": 50.8,
+    "after": 100.0
   }
 }

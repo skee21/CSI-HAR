@@ -3,7 +3,7 @@
 Trains the CSIActivityCNN on Recurrence Plot features generated in Phase 3.
 Implements:
     - WeightedRandomSampler for balanced mini-batches
-    - Weighted CrossEntropyLoss penalizing minority class (Falling)
+    - Weighted CrossEntropyLoss with Empty bias for false-positive reduction
     - Early stopping on validation loss
     - Per-class metrics: Classification Report + Confusion Matrix
 
@@ -27,7 +27,7 @@ from model import CSIActivityCNN, count_parameters
 
 
 # Label names for reporting
-LABEL_NAMES = ['empty', 'walking', 'falling']
+LABEL_NAMES = ['empty', 'walking']
 
 
 def compute_class_weights(y: np.ndarray, num_classes: int) -> torch.Tensor:
@@ -157,6 +157,14 @@ def main():
     y_train = np.load(features_dir / 'y_train.npy')
     X_test = np.load(features_dir / 'X_test.npy')
     y_test = np.load(features_dir / 'y_test.npy')
+
+    # Filter out Falling class (label 2) -- binary classification only
+    train_mask = y_train != 2
+    X_train = X_train[train_mask]
+    y_train = y_train[train_mask]
+    test_mask = y_test != 2
+    X_test = X_test[test_mask]
+    y_test = y_test[test_mask]
 
     num_classes = len(LABEL_NAMES)
 

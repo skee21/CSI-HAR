@@ -405,4 +405,36 @@ Add full system observability via persistent logging, generate publication-quali
 *   `progress.md` -- Updated to reflect Phase 8.
 
 ---
-**PROJECT COMPLETE.** The system is robust against environmental Domain Shift, physical 2.4 GHz spectrum congestion, and now fully observable via comprehensive logging, metric generation, and headless edge deployment.
+
+## Phase 9: Binary Classification & Empty Bias Migration (COMPLETED)
+
+### Goal
+Simplify the model architecture to a binary classification system (Empty vs Walking) and implement a strong algorithmic bias toward the "Empty" state. This addresses the high false positive rate (predicting Walking when the room is Empty) observed in live inference. The "Falling" class was permanently removed to eliminate severe class imbalance (6.7%) and improve baseline accuracy.
+
+### Implementation Details
+
+1. **Model Architecture Updates (`model.py` & `train.py`)**
+   *   Changed the output fully connected layer of `CSIActivityCNN` to output exactly 2 logits (`num_classes=2`).
+   *   Removed the `Falling` class from `LABEL_NAMES` and filtered out all falling samples (`label == 2`) upon data load in `train.py`.
+   *   This achieved a perfect 50/50 class balance (361 Empty, 361 Walking) resulting in **94.5% test accuracy** (up from 75.8% in the 3-class baseline).
+
+2. **Empty Bias via Loss Weighting (`live_inference.py`)**
+   *   During GPU Transfer Learning (the 25-epoch calibration step), the `CrossEntropyLoss` was given a hardcoded class weight tensor: `weight=torch.tensor([2.5, 1.0])`.
+   *   In PyTorch, weights map directly to the target label. Penalizing Label 0 (`Empty`) by 2.5x forces the network to heavily minimize False Positives (i.e., predicting Walking when the true state is Empty).
+
+3. **Strict Confidence Thresholding**
+   *   Replaced the `argmax()` classification in the live inference loop with a strict confidence check.
+   *   The system now outputs "Walking" *only* if the Softmax probability `probs[1] > 0.75`. Otherwise, it defaults to "Empty" (`pred_idx = 0`).
+   *   This complements the Loss weighting by ensuring the system requires high mathematical certainty before triggering an active state.
+
+4. **Metrics Visualization Compatibility**
+   *   Updated `visualize_metrics.py` to dynamically handle binary data.
+   *   Ablation studies and ROC curves now track "Walking Recall" rather than "Falling Recall".
+
+### Key Files
+*   `live_inference.py` -- Implemented `[2.5, 1.0]` weighted loss and 0.75 threshold inference logic.
+*   `train.py` -- Stripped falling data, updated to 2-class architecture.
+*   `visualize_metrics.py` -- Dynamically bounded loops and indices to gracefully handle binary metric generation.
+
+---
+**PROJECT COMPLETE.** The system is now a highly accurate (94.5%), binary human-presence detector robust against environmental Domain Shift, 2.4 GHz spectrum congestion, and false positives.
