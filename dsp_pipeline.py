@@ -1,25 +1,23 @@
 """
 dsp_pipeline.py - Phase 2: Digital Signal Processing & Cleansing
 
-A reusable CSI denoising pipeline that processes raw amplitude data through
-five sequential stages:
-  1. Outlier Removal   (Hampel filter)
-  2. Time Interpolation (resample to constant 100 Hz)
-  3. Frequency Isolation (low-pass Butterworth filter)
-  4. Dimensionality Reduction (PCA)
-  5. Z-Score Normalization (StandardScaler)
+A reusable CSI denoising pipeline that processes raw complex CSI data through
+three sequential stages:
+  1. MTI Complex Clutter Rejection (temporal mean subtraction + 1st-order IIR)
+  2. Amplitude Conversion + Time Interpolation (resample to constant 100 Hz)
+  3. Dimensionality Reduction (PCA)
 
 Usage (offline batch):
-    pipeline = CSIDenoisePipeline(target_fs=100.0, cutoff_hz=5.0, n_components=5)
-    cleaned = pipeline.fit_transform(amplitudes, timestamps)
+    pipeline = CSIDenoisePipeline(target_fs=100.0, n_components=5)
+    cleaned = pipeline.fit_transform(raw_csi, timestamps)
 
 Usage (live inference - Phase 5):
     pipeline = CSIDenoisePipeline.load("models/dsp_pipeline.pkl")
-    cleaned = pipeline.transform(amplitudes, timestamps)
+    cleaned = pipeline.transform(raw_csi, timestamps)
 """
 
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import lfilter, butter, filtfilt
 from scipy.interpolate import interp1d
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -28,119 +26,45 @@ from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
-# Hampel filter (outlier removal)
-# ---------------------------------------------------------------------------
-def hampel_filter(data: np.ndarray, window_size: int = 5,
-                  n_sigma: float = 3.0) -> np.ndarray:
-    """Apply a Hampel filter independently to each column of a 2D array.
-
-    The Hampel filter detects outliers by comparing each value against the
-    median of a sliding window.  Values that deviate from the local median
-    by more than ``n_sigma`` times the local MAD (median absolute deviation)
-    are replaced with the local median.
-
-    This implementation uses a vectorized rolling-median approach for
-    performance on large arrays (e.g., 20k x 996).
-
-    Parameters
-    ----------
-    data : ndarray, shape (N, C)
-        Input array where N = time samples, C = channels / subcarriers.
-    window_size : int
-        Half-width of the sliding window (total width = 2*window_size + 1).
-    n_sigma : float
-        Number of MAD-scaled standard deviations to use as the outlier
-        threshold.
-
-    Returns
-    -------
-    filtered : ndarray, same shape as *data*
-        Copy of *data* with outliers replaced by the local median.
-    """
-    from scipy.ndimage import median_filter as _median_filter
-
-    # k scales MAD to approximate standard deviation for normal data.
-    k = 1.4826
-    full_width = 2 * window_size + 1
-
-    # Compute rolling median and MAD using scipy's fast median_filter
-    rolling_median = _median_filter(data.astype(np.float64),
-                                    size=(full_width, 1), mode='reflect')
-    rolling_mad = k * _median_filter(
-        np.abs(data.astype(np.float64) - rolling_median),
-        size=(full_width, 1), mode='reflect'
-    )
-
-    # Identify outliers: deviation exceeds threshold
-    deviation = np.abs(data - rolling_median)
-    # Avoid division by zero; where MAD is tiny, no outlier detection needed
-    outlier_mask = (rolling_mad > 1e-9) & (deviation > n_sigma * rolling_mad)
-
-    filtered = data.copy()
-    filtered[outlier_mask] = rolling_median[outlier_mask].astype(data.dtype)
-
-    return filtered
-
-
-# ---------------------------------------------------------------------------
 # CSI Denoise Pipeline
 # ---------------------------------------------------------------------------
 class CSIDenoisePipeline:
-    """Five-stage CSI denoising and feature-preparation pipeline.
+    """Three-stage CSI denoising and feature-preparation pipeline.
 
     Stages (executed in order):
-        1. Outlier removal   - Hampel filter per subcarrier
-        2. Time interpolation - resample to a constant sampling rate
-        3. Low-pass filter   - Butterworth filter to isolate motion frequencies
-        4. PCA               - reduce subcarrier dimensions to k components
-        5. Z-score norm      - zero-center + unit-variance scaling
+        1. MTI Clutter Rejection - phase-aware 1st-order IIR on raw complex data
+        2. Amplitude + Interp    - magnitude conversion and resampling to constant 100 Hz
+        3. PCA                   - reduce subcarrier dimensions to k components
 
     The pipeline exposes a scikit-learn-like API with ``fit_transform`` and
-    ``transform`` methods. After fitting, the PCA and Scaler state can be
+    ``transform`` methods. After fitting, the PCA state can be
     saved/loaded for use in live inference (Phase 5).
     """
 
-    def __init__(self, target_fs: float = 100.0, cutoff_hz: float = 5.0,
-                 butter_order: int = 4, n_components: int = 5,
-                 hampel_window: int = 5, hampel_sigma: float = 3.0):
+    def __init__(self, target_fs: float = 100.0, n_components: int = 5,
+                 mti_alpha: float = 0.80, cutoff_hz: float = 10.0, butter_order: int = 4):
         """
         Parameters
         ----------
         target_fs : float
             Target constant sampling rate in Hz for time interpolation.
-        cutoff_hz : float
-            Low-pass Butterworth cutoff frequency in Hz.
-        butter_order : int
-            Order of the Butterworth filter.
         n_components : int
             Number of principal components to keep after PCA.
-        hampel_window : int
-            Half-width of the Hampel filter sliding window.
-        hampel_sigma : float
-            Outlier threshold for the Hampel filter (in MAD units).
+        mti_alpha : float
+            IIR high-pass (Moving Target Indicator) feedback coefficient.
+            Controls the cutoff of the clutter rejection filter.
+            Higher values (closer to 1.0) reject slower-varying clutter.
         """
         self.target_fs = target_fs
+        self.n_components = n_components
+        self.mti_alpha = mti_alpha
         self.cutoff_hz = cutoff_hz
         self.butter_order = butter_order
-        self.n_components = n_components
-        self.hampel_window = hampel_window
-        self.hampel_sigma = hampel_sigma
 
         # Fitted state (populated by fit_transform)
         self.pca: PCA | None = None
         self.scaler: StandardScaler | None = None
         self._fitted = False
-
-    # ------------------------------------------------------------------
-    # Stage 1: Outlier removal
-    # ------------------------------------------------------------------
-    def _remove_outliers(self, amplitudes: np.ndarray) -> np.ndarray:
-        """Apply Hampel filter to remove impulse noise."""
-        return hampel_filter(
-            amplitudes,
-            window_size=self.hampel_window,
-            n_sigma=self.hampel_sigma,
-        )
 
     # ------------------------------------------------------------------
     # Stage 2: Time interpolation
@@ -187,30 +111,55 @@ class CSIDenoisePipeline:
 
         return resampled, new_ts
 
-    # ------------------------------------------------------------------
-    # Stage 3: Low-pass Butterworth filter
-    # ------------------------------------------------------------------
-    def _lowpass_filter(self, amplitudes: np.ndarray) -> np.ndarray:
-        """Apply a zero-phase Butterworth low-pass filter.
+    def _lowpass_filter(self, data: np.ndarray) -> np.ndarray:
+        nyq = 0.5 * self.target_fs
+        normal_cutoff = self.cutoff_hz / nyq
+        b, a = butter(self.butter_order, normal_cutoff, btype='low', analog=False)
+        return filtfilt(b, a, data, axis=0).astype(np.float32)
 
-        The cutoff is clamped to be strictly below the Nyquist frequency
-        of the resampled data (target_fs / 2).
+    # ------------------------------------------------------------------
+    # Stage 1: Moving Target Indicator (MTI) Clutter Rejection
+    # ------------------------------------------------------------------
+    def remove_clutter(self, complex_data: np.ndarray) -> np.ndarray:
+        """Remove static and slow-periodic clutter via MTI filtering.
+
+        Two-step process applied column-wise (per subcarrier) on COMPLEX data:
+
+        1. **Temporal Mean Subtraction** -- removes the static DC component
+           (fixed environment reflections):
+             X_dynamic(t, k) = X(t, k) - mean(X(:, k))
+
+        2. **1st-Order IIR High-Pass (MTI)** -- removes slow-varying
+           periodic disturbances (e.g., spinning fans) by applying a
+           first-order difference filter with exponential feedback:
+             Y(t) = X_dyn(t) - X_dyn(t-1) + alpha * Y(t-1)
+           Implemented via scipy.signal.lfilter with b=[1, -1], a=[1, -alpha].
+
+        Parameters
+        ----------
+        complex_data : ndarray, shape (N, C)
+            Raw complex CSI data (I + jQ).
+
+        Returns
+        -------
+        clutter_free : ndarray, shape (N, C)
+            Clutter-rejected complex signal retaining only dynamic human-motion
+            phase and amplitude changes.
         """
-        nyquist = self.target_fs / 2.0
-        # Ensure cutoff is below Nyquist
-        effective_cutoff = min(self.cutoff_hz, nyquist * 0.95)
-        wn = effective_cutoff / nyquist
+        if complex_data.shape[0] < 3:
+            # Too short for meaningful filtering
+            return complex_data
 
-        sos = butter(self.butter_order, wn, btype='low', output='sos')
+        # Step 1: Temporal Mean Subtraction (remove static DC per subcarrier)
+        x_dynamic = complex_data - np.mean(complex_data, axis=0, keepdims=True)
 
-        # sosfiltfilt requires at least padlen*3 samples; use shorter pad
-        # if the signal is short.
-        min_padlen = 3 * max(len(sos) * 2, 1)
-        if amplitudes.shape[0] <= min_padlen:
-            # Signal too short for filtfilt - fall back to no filtering
-            return amplitudes
+        # Step 2: 1st-order IIR high-pass (MTI filter)
+        # Transfer function: H(z) = (1 - z^{-1}) / (1 - alpha * z^{-1})
+        b = np.array([1.0, -1.0])
+        a = np.array([1.0, -self.mti_alpha])
+        clutter_free = lfilter(b, a, x_dynamic, axis=0).astype(np.float32)
 
-        return sosfiltfilt(sos, amplitudes, axis=0).astype(np.float32)
+        return clutter_free
 
     # ------------------------------------------------------------------
     # Stage 4: PCA dimensionality reduction
@@ -248,31 +197,44 @@ class CSIDenoisePipeline:
     # Public API
     # ==================================================================
 
-    def preprocess(self, amplitudes: np.ndarray,
+    def preprocess(self, raw_data: np.ndarray,
                    timestamps: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Run stages 1-3 on a SINGLE contiguous recording.
+        """Run preprocessing on a SINGLE contiguous recording.
 
         This method MUST be called on each file individually before
-        concatenating for PCA/Scaler fitting.  Running it on concatenated
+        concatenating for PCA fitting. Running it on concatenated
         data with timestamp gaps will produce incorrect results.
 
         Parameters
         ----------
-        amplitudes : ndarray, shape (N, C)
+        raw_data : ndarray, shape (N, C)
+            Complex CSI data (I + jQ).
         timestamps : ndarray, shape (N,)
 
         Returns
         -------
-        filtered : ndarray, shape (M, C) - resampled + filtered
-        new_ts   : ndarray, shape (M,)   - uniform timestamps
+        resampled : ndarray, shape (M, C) - resampled amplitudes
+        new_ts    : ndarray, shape (M,)   - uniform timestamps
         """
-        cleaned = self._remove_outliers(amplitudes)
-        resampled, new_ts = self._interpolate(cleaned, timestamps)
-        filtered = self._lowpass_filter(resampled)
-        return filtered, new_ts
+        # 1. Amplitude Conversion
+        amplitudes = np.abs(raw_data)
+
+        # 1.5 Packet-wise AGC Normalization
+        amplitudes = amplitudes / (np.mean(amplitudes, axis=1, keepdims=True) + 1e-8)
+
+        # 2. MTI Clutter Removal
+        clutter_free = self.remove_clutter(amplitudes)
+
+        # 3. Interpolation to 100 Hz
+        resampled, new_ts = self._interpolate(clutter_free, timestamps)
+
+        # 4. Smoothing
+        smoothed = self._lowpass_filter(resampled)
+
+        return smoothed, new_ts
 
     def fit_reduce(self, amplitudes: np.ndarray) -> np.ndarray:
-        """Fit PCA + Scaler (stages 4-5) on combined data, return transformed.
+        """Fit PCA (stage 4) on combined data, return transformed.
 
         Call this ONCE on the concatenation of all preprocessed files.
 
@@ -285,12 +247,11 @@ class CSIDenoisePipeline:
         normalized : ndarray, shape (N_total, k)
         """
         reduced = self._fit_pca(amplitudes)
-        normalized = self._fit_scaler(reduced)
         self._fitted = True
-        return normalized
+        return reduced
 
     def apply_reduce(self, amplitudes: np.ndarray) -> np.ndarray:
-        """Apply previously fitted PCA + Scaler (stages 4-5).
+        """Apply previously fitted PCA (stage 4).
 
         Parameters
         ----------
@@ -303,8 +264,7 @@ class CSIDenoisePipeline:
         if not self._fitted:
             raise RuntimeError("Pipeline not fitted. Call fit_reduce first.")
         reduced = self._apply_pca(amplitudes)
-        normalized = self._apply_scaler(reduced)
-        return normalized
+        return reduced
 
     def fit_transform(self, amplitudes: np.ndarray,
                       timestamps: np.ndarray) -> dict:
@@ -374,11 +334,10 @@ class CSIDenoisePipeline:
         path.parent.mkdir(parents=True, exist_ok=True)
         state = {
             'target_fs': self.target_fs,
+            'n_components': self.n_components,
+            'mti_alpha': self.mti_alpha,
             'cutoff_hz': self.cutoff_hz,
             'butter_order': self.butter_order,
-            'n_components': self.n_components,
-            'hampel_window': self.hampel_window,
-            'hampel_sigma': self.hampel_sigma,
             'pca': self.pca,
             'scaler': self.scaler,
         }
@@ -392,14 +351,13 @@ class CSIDenoisePipeline:
         with open(path, 'rb') as f:
             state = pickle.load(f)
         pipe = cls(
-            target_fs=state['target_fs'],
-            cutoff_hz=state['cutoff_hz'],
-            butter_order=state['butter_order'],
-            n_components=state['n_components'],
-            hampel_window=state['hampel_window'],
-            hampel_sigma=state['hampel_sigma'],
+            target_fs=state.get('target_fs', 100.0),
+            n_components=state.get('n_components', 5),
+            mti_alpha=state.get('mti_alpha', 0.80),
+            cutoff_hz=state.get('cutoff_hz', 10.0),
+            butter_order=state.get('butter_order', 4),
         )
         pipe.pca = state['pca']
-        pipe.scaler = state['scaler']
-        pipe._fitted = pipe.pca is not None and pipe.scaler is not None
+        pipe.scaler = state.get('scaler', None)
+        pipe._fitted = pipe.pca is not None
         return pipe

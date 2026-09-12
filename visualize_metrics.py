@@ -238,36 +238,16 @@ def run_ablation_study(output_path: Path):
     configs = [
         {
             'name': 'Full Pipeline (Baseline)',
-            'hampel': True,
-            'butter': True,
-            'pca_components': 5,
-            'weighted_sampler': True,
-        },
-        {
-            'name': 'Without Hampel Filter',
-            'hampel': False,
-            'butter': True,
-            'pca_components': 5,
-            'weighted_sampler': True,
-        },
-        {
-            'name': 'Without Butterworth Filter',
-            'hampel': True,
-            'butter': False,
             'pca_components': 5,
             'weighted_sampler': True,
         },
         {
             'name': 'PCA: 2 Components',
-            'hampel': True,
-            'butter': True,
             'pca_components': 2,
             'weighted_sampler': True,
         },
         {
             'name': 'Without WeightedSampler',
-            'hampel': True,
-            'butter': True,
             'pca_components': 5,
             'weighted_sampler': False,
         },
@@ -395,16 +375,12 @@ def _train_ablation_variant(cfg: dict, cleaned_files: list) -> dict:
     from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
     from sklearn.decomposition import PCA
     from scipy.interpolate import interp1d
-    from scipy.signal import butter, sosfiltfilt
-    from dsp_pipeline import hampel_filter
     from feature_engineering import RecurrencePlotTransformer
     from model import CSIActivityCNN
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     n_comp = cfg['pca_components']
     target_fs = 100.0
-    cutoff_hz = 5.0
-    butter_order = 4
 
     all_preprocessed = []
     all_labels = []
@@ -422,30 +398,15 @@ def _train_ablation_variant(cfg: dict, cleaned_files: list) -> dict:
         else:
             continue
 
-        # Stage 1: Hampel
-        if cfg['hampel']:
-            cleaned_amps = hampel_filter(amps)
-        else:
-            cleaned_amps = amps.copy()
-
-        # Stage 2: Interpolation (always needed)
+        # Interpolation (resample to target_fs)
         t_uniform = np.arange(times[0], times[-1], 1.0 / target_fs)
         if len(t_uniform) < 2:
             continue
-        interp_func = interp1d(times, cleaned_amps, axis=0, kind='linear',
+        interp_func = interp1d(times, amps, axis=0, kind='linear',
                                fill_value='extrapolate')
         resampled = np.nan_to_num(interp_func(t_uniform))
 
-        # Stage 3: Butterworth
-        if cfg['butter']:
-            nyq = target_fs / 2.0
-            cutoff = min(cutoff_hz, nyq * 0.95)
-            sos = butter(butter_order, cutoff / nyq, btype='low', output='sos')
-            filtered = sosfiltfilt(sos, resampled, axis=0)
-        else:
-            filtered = resampled
-
-        all_preprocessed.append(filtered)
+        all_preprocessed.append(resampled)
         all_labels.append(label)
 
     # Stage 4: PCA (fit on all data)

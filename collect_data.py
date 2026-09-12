@@ -83,7 +83,7 @@ def parse_csi(csi_line: str):
             return None
         imaginary = raw[0::2]
         real = raw[1::2]
-        return np.sqrt(imaginary ** 2 + real ** 2)
+        return real + 1j * imaginary
     except (IndexError, ValueError):
         return None
 
@@ -253,6 +253,7 @@ class HeatmapCanvas(FigureCanvas):
 
     def update_heatmap(self, amplitudes: np.ndarray):
         n = len(amplitudes)
+        amplitudes = np.abs(amplitudes)
 
         if self._history is None or self._num_sub != n:
             self._num_sub = n

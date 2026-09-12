@@ -290,10 +290,6 @@ def main():
         help="Number of PCA components (default: 5)"
     )
     parser.add_argument(
-        '--cutoff', type=float, default=5.0,
-        help="Butterworth low-pass cutoff in Hz (default: 5.0)"
-    )
-    parser.add_argument(
         '--target-fs', type=float, default=100.0,
         help="Target sampling rate for interpolation in Hz (default: 100.0)"
     )
@@ -309,14 +305,12 @@ def main():
 
     print("Phase 2: DSP & Cleansing - Batch Processor")
     print(f"  PCA components:  {args.n_components}")
-    print(f"  Butterworth cutoff: {args.cutoff} Hz")
     print(f"  Target sample rate: {args.target_fs} Hz")
     print(f"  Output directory:   {output_dir}")
     print()
 
     pipeline_cfg = {
         'target_fs': args.target_fs,
-        'cutoff_hz': args.cutoff,
         'n_components': args.n_components,
     }
 

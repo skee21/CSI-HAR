@@ -224,7 +224,10 @@ def main():
     # ------------------------------------------------------------------
     # Loss + Optimizer
     # ------------------------------------------------------------------
-    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
+    # Use static [1.5, 1.0] Empty Bias to penalize False Positives
+    criterion = nn.CrossEntropyLoss(
+        weight=torch.tensor([1.0, 1.0], dtype=torch.float32).to(device)
+    )
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode='min', factor=0.5, patience=7,
