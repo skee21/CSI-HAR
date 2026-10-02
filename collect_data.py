@@ -49,7 +49,7 @@ from matplotlib.figure import Figure
 # ---------------------------------------------------------------------------
 DEFAULT_PORT = "/dev/ttyUSB1"
 DEFAULT_TX_PORT = "/dev/ttyUSB0"
-DEFAULT_BAUD = 115200
+DEFAULT_BAUD = 460800
 DEFAULT_DURATION = 10        # seconds per recording session
 DEFAULT_DATA_DIR = "data/raw"
 CHUNK_SIZE = 500             # packets per auto-save chunk
@@ -83,7 +83,8 @@ def parse_csi(csi_line: str):
             return None
         imaginary = raw[0::2]
         real = raw[1::2]
-        return real + 1j * imaginary
+        complex_csi = real + 1j * imaginary
+        return np.abs(complex_csi).astype(np.float32)
     except (IndexError, ValueError):
         return None
 

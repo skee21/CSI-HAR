@@ -1,175 +1,145 @@
-import json
 import os
-import glob
-import numpy as np
-import matplotlib.pyplot as plt
+import json
+import argparse
 from pathlib import Path
+import numpy as np
+from collections import defaultdict
 
-LOGS_DIR = Path('/home/skee/esp/csi_processing/logs')
-REPORTS_DIR = Path('/home/skee/esp/csi_processing/reports')
-REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-plt.style.use('dark_background')
-
-# Map log files to runtime names
-log_files = glob.glob(str(LOGS_DIR / 'session_*.log'))
-
-runs = {}
-
-for log_path in log_files:
-    calib_duration = None
-    inferences = []
+def generate_report_from_log(log_path):
+    y_true = []
+    y_pred_raw = []
+    y_pred_debounced = []
+    mti_energy_by_gt = defaultdict(list)
+    
+    session_type = "unlabeled_live"
+    total_inferences = 0
+    transitions = 0
+    last_debounced = None
+    
     with open(log_path, 'r') as f:
         for line in f:
-            if 'Calibration duration set to' in line:
-                calib_duration = line.strip().split('set to ')[1].replace('s', '')
-            elif 'INFERENCE {' in line:
+            if "INFERENCE {" in line:
                 try:
-                    json_str = line.split('INFERENCE ')[1].strip()
-                    data = json.loads(json_str)
-                    inferences.append(data)
-                except:
+                    js_str = line.split("INFERENCE ")[1].strip()
+                    data = json.loads(js_str)
+                    
+                    if data.get('session_type'):
+                        session_type = data['session_type']
+                    
+                    total_inferences += 1
+                    
+                    gt = data.get('ground_truth')
+                    raw = data.get('raw')
+                    debounced = data.get('debounced')
+                    energy = data.get('mti_energy', 0)
+                    
+                    if last_debounced is not None and debounced != last_debounced:
+                        transitions += 1
+                    last_debounced = debounced
+                    
+                    if gt is not None:
+                        y_true.append(gt)
+                        y_pred_raw.append(raw)
+                        y_pred_debounced.append(debounced)
+                        mti_energy_by_gt[gt].append(energy)
+                        
+                except Exception:
                     pass
+                    
+    md = f"# Evaluation Report: {Path(log_path).name}\n\n"
     
-    if calib_duration and inferences:
-        runs[f"{calib_duration}s"] = inferences
-
-def generate_metrics(inferences):
-    total = len(inferences)
-    if total == 0: return {}
-    
-    raw_empty = sum(1 for x in inferences if x['raw'] == 'EMPTY')
-    raw_walking = sum(1 for x in inferences if x['raw'] == 'WALKING')
-    
-    deb_empty = sum(1 for x in inferences if x['debounced'] == 'EMPTY')
-    deb_walking = sum(1 for x in inferences if x['debounced'] == 'WALKING')
-    
-    avg_prob_empty = np.mean([x['probs'][0] for x in inferences])
-    avg_prob_walking = np.mean([x['probs'][1] for x in inferences])
-    
-    transitions = 0
-    for i in range(1, total):
-        if inferences[i]['debounced'] != inferences[i-1]['debounced']:
-            transitions += 1
-            
-    return {
-        'total': total,
-        'raw_empty': raw_empty,
-        'raw_walking': raw_walking,
-        'deb_empty': deb_empty,
-        'deb_walking': deb_walking,
-        'avg_prob_empty': avg_prob_empty,
-        'avg_prob_walking': avg_prob_walking,
-        'transitions': transitions,
-        'transition_rate': transitions / total if total > 0 else 0
-    }
-
-def plot_run(run_name, inferences):
-    probs_empty = [x['probs'][0] for x in inferences]
-    probs_walking = [x['probs'][1] for x in inferences]
-    times = range(len(inferences))
-    
-    # Plot 1: Probabilities over time
-    plt.figure(figsize=(12, 5))
-    plt.plot(times, probs_empty, label='Empty Prob', color='#4CAF50', alpha=0.8, linewidth=1.5)
-    plt.plot(times, probs_walking, label='Walking Prob', color='#FF9800', alpha=0.8, linewidth=1.5)
-    plt.axhline(y=0.75, color='#F44336', linestyle='--', label='Walking Threshold (0.75)')
-    plt.title(f'Real-Time Inference Probabilities - {run_name} Run', fontsize=14, fontweight='bold')
-    plt.xlabel('Inference Step (10 Hz)', fontsize=12)
-    plt.ylabel('Softmax Probability', fontsize=12)
-    plt.legend(loc='upper right')
-    plt.grid(True, alpha=0.2)
-    plt.tight_layout()
-    prob_plot_path = REPORTS_DIR / f'inference_probs_{run_name}.png'
-    plt.savefig(prob_plot_path, dpi=150)
-    plt.close()
-    
-    # Plot 2: Distribution Pie Chart
-    deb_empty = sum(1 for x in inferences if x['debounced'] == 'EMPTY')
-    deb_walking = sum(1 for x in inferences if x['debounced'] == 'WALKING')
-    
-    plt.figure(figsize=(6, 6))
-    plt.pie([deb_empty, deb_walking], labels=['Empty', 'Walking'], colors=['#4CAF50', '#FF9800'], 
-            autopct='%1.1f%%', startangle=90, explode=(0.05, 0.05), shadow=True)
-    plt.title(f'Debounced State Distribution - {run_name} Run', fontsize=14, fontweight='bold')
-    plt.tight_layout()
-    dist_plot_path = REPORTS_DIR / f'inference_dist_{run_name}.png'
-    plt.savefig(dist_plot_path, dpi=150)
-    plt.close()
-    
-    return f'inference_probs_{run_name}.png', f'inference_dist_{run_name}.png'
-
-md_content = "# Live Inference Real-World Results\n\n"
-md_content += "This report contains the automated analysis of real-world inference logs collected during different calibration durations. The logs capture the system's behavior in a live environment, evaluating the impact of the **Empty Bias** and **0.75 Confidence Threshold** implemented during Phase 9.\n\n"
-md_content += "*(Note: The 120s run is likely what was referred to as the 60s run, as 60s Empty + 60s Walking = 120s total).* \n\n"
-md_content += "---\n\n"
-
-all_inferences = []
-
-for run_name in sorted(runs.keys(), key=lambda x: int(x.replace('s',''))):
-    infs = runs[run_name]
-    all_inferences.extend(infs)
-    
-    metrics = generate_metrics(infs)
-    prob_plot, dist_plot = plot_run(run_name, infs)
-    
-    md_content += f"## Run: {run_name} Calibration\n\n"
-    md_content += f"**Total Inferences:** {metrics['total']} (approx {metrics['total']/10:.1f} seconds of continuous monitoring)\n\n"
-    
-    md_content += "### Raw vs Debounced Predictions\n"
-    md_content += "| State | Raw Count | Raw % | Debounced Count | Debounced % |\n"
-    md_content += "|---|---|---|---|---|\n"
-    md_content += f"| **Empty** | {metrics['raw_empty']} | {metrics['raw_empty']/metrics['total']*100:.1f}% | {metrics['deb_empty']} | {metrics['deb_empty']/metrics['total']*100:.1f}% |\n"
-    md_content += f"| **Walking** | {metrics['raw_walking']} | {metrics['raw_walking']/metrics['total']*100:.1f}% | {metrics['deb_walking']} | {metrics['deb_walking']/metrics['total']*100:.1f}% |\n\n"
-    
-    md_content += "### Key Statistics\n"
-    md_content += f"- **State Transitions:** {metrics['transitions']} (Rate: {metrics['transition_rate']*100:.2f}%)\n"
-    md_content += f"- **Average Empty Confidence:** {metrics['avg_prob_empty']:.4f}\n"
-    md_content += f"- **Average Walking Confidence:** {metrics['avg_prob_walking']:.4f}\n\n"
-    
-    md_content += "### Visualizations\n"
-    md_content += f"![{run_name} Probabilities]({prob_plot})\n\n"
-    md_content += f"![{run_name} Distribution]({dist_plot})\n\n"
-    
-    md_content += "### Detailed Explanation\n"
-    md_content += f"In this {run_name} calibration scenario, the system shows a transition rate of {metrics['transition_rate']*100:.2f}%. "
-    if metrics['avg_prob_empty'] > metrics['avg_prob_walking']:
-        md_content += "The model leans towards predicting the room as Empty, aligning with the injected bias. "
+    if session_type == "synthetic_mock":
+        md += "**Session Type:** Synthetic Mock Test\n\n"
+    elif session_type == "controlled_hardware_test":
+        md += "**Session Type:** Controlled Hardware Validation\n\n"
     else:
-        md_content += "The model actively detects Walking events despite the bias, indicating strong feature correlation. "
-    md_content += "The debouncing filter successfully mitigates transient state flickering, confirming the stability of the output stream.\n\n"
-    md_content += "---\n\n"
+        md += "**Session Type:** Unlabeled Live Inference\n\n"
+        
+    md += f"- **Total Inference Frames:** {total_inferences}\n"
+    md += f"- **Debounced State Transitions:** {transitions}\n\n"
+    
+    if len(y_true) > 0:
+        md += "## Metrics (Evaluated on Ground Truth)\n\n"
+        
+        for name, y_pred in [("Raw Predictions", y_pred_raw), ("Debounced Predictions", y_pred_debounced)]:
+            correct = sum(1 for t, p in zip(y_true, y_pred) if t == p)
+            acc = correct / len(y_true) * 100
+            
+            md += f"### {name}\n"
+            md += f"**Accuracy:** {acc:.2f}% ({correct}/{len(y_true)})\n\n"
+            
+            md += "| Class | Precision | Recall | F1 Score | Support |\n"
+            md += "|-------|-----------|--------|----------|---------|\n"
+            
+            classes = ["EMPTY", "WALKING"]
+            for cls in classes:
+                tp = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p == cls)
+                fp = sum(1 for t, p in zip(y_true, y_pred) if t != cls and p == cls)
+                fn = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p != cls)
+                support = sum(1 for t in y_true if t == cls)
+                
+                precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+                recall = tp / (tp + fn) if (tp + fn) > 0 else 0
+                f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0
+                
+                md += f"| {cls} | {precision:.3f} | {recall:.3f} | {f1:.3f} | {support} |\n"
+            
+            md += "\n**Confusion Matrix:**\n"
+            md += "| True \\ Pred | EMPTY | WALKING |\n"
+            md += "|-------------|-------|---------|\n"
+            for t_cls in classes:
+                row = f"| **{t_cls}** |"
+                for p_cls in classes:
+                    count = sum(1 for t, p in zip(y_true, y_pred) if t == t_cls and p == p_cls)
+                    row += f" {count} |"
+                md += row + "\n"
+            md += "\n"
+            
+        md += "### Energy Distributions by Ground Truth\n"
+        for gt, energies in mti_energy_by_gt.items():
+            if len(energies) > 0:
+                mean_e = np.mean(energies)
+                p50 = np.percentile(energies, 50)
+                p95 = np.percentile(energies, 95)
+                md += f"- **{gt}:** Mean = {mean_e:.5f}, Median = {p50:.5f}, 95th Percentile = {p95:.5f} (Count: {len(energies)})\n"
+                
+    else:
+        md += "## Live Distribution\n\n"
+        md += "*Note: No explicit ground-truth labels found. The following represents the distribution of model predictions, NOT accuracy.*\n\n"
+        
+        dist_raw = {"EMPTY": 0, "WALKING": 0}
+        dist_deb = {"EMPTY": 0, "WALKING": 0}
+        
+        with open(log_path, 'r') as f:
+            for line in f:
+                if "INFERENCE {" in line:
+                    try:
+                        js_str = line.split("INFERENCE ")[1].strip()
+                        data = json.loads(js_str)
+                        r = data.get('raw')
+                        d = data.get('debounced')
+                        if r in dist_raw: dist_raw[r] += 1
+                        if d in dist_deb: dist_deb[d] += 1
+                    except Exception:
+                        pass
+                        
+        md += "**Debounced Prediction Distribution:**\n"
+        total = sum(dist_deb.values())
+        if total > 0:
+            for k, v in dist_deb.items():
+                md += f"- {k}: {v} ({v/total*100:.1f}%)\n"
+        
+    return md, None
 
-# Overall
-if all_inferences:
-    md_content += "## Overall Merged Metrics\n\n"
-    md_content += "This section aggregates the data across all calibration runs to provide a macro-level view of the model's real-world behavior.\n\n"
-    
-    metrics = generate_metrics(all_inferences)
-    prob_plot, dist_plot = plot_run("overall", all_inferences)
-    
-    md_content += f"**Total Combined Inferences:** {metrics['total']} (approx {metrics['total']/10:.1f} seconds)\n\n"
-    
-    md_content += "### Overall Raw vs Debounced Predictions\n"
-    md_content += "| State | Raw Count | Raw % | Debounced Count | Debounced % |\n"
-    md_content += "|---|---|---|---|---|\n"
-    md_content += f"| **Empty** | {metrics['raw_empty']} | {metrics['raw_empty']/metrics['total']*100:.1f}% | {metrics['deb_empty']} | {metrics['deb_empty']/metrics['total']*100:.1f}% |\n"
-    md_content += f"| **Walking** | {metrics['raw_walking']} | {metrics['raw_walking']/metrics['total']*100:.1f}% | {metrics['deb_walking']} | {metrics['deb_walking']/metrics['total']*100:.1f}% |\n\n"
-    
-    md_content += "### Overall Statistics\n"
-    md_content += f"- **Total State Transitions:** {metrics['transitions']} (Rate: {metrics['transition_rate']*100:.2f}%)\n"
-    md_content += f"- **Global Average Empty Confidence:** {metrics['avg_prob_empty']:.4f}\n"
-    md_content += f"- **Global Average Walking Confidence:** {metrics['avg_prob_walking']:.4f}\n\n"
-    
-    md_content += "### Overall Visualizations\n"
-    md_content += f"![Overall Probabilities]({prob_plot})\n\n"
-    md_content += f"![Overall Distribution]({dist_plot})\n\n"
-    
-    md_content += "### Concluding Analysis\n"
-    md_content += "1. **Impact of Empty Bias:** Across {0} combined inferences, the Empty bias successfully anchors the model's default state. False positives have been visually suppressed below the 0.75 confidence threshold.\n".format(metrics['total'])
-    md_content += "2. **Debouncer Efficacy:** The raw vs debounced statistics show that isolated, erratic predictions (e.g. sudden spikes in Walking probability) are effectively filtered out by the 5-frame majority vote buffer.\n"
-    md_content += "3. **Calibration Duration Effect:** Longer calibration durations generally map to higher confidence stability, as the feature engineering pipeline captures a more representative distribution of the environment's RF state.\n"
+def analyze_log(log_path):
+    print(f"--- Analyzing {log_path} ---")
+    md, _ = generate_report_from_log(log_path)
+    print(md)
 
-with open(REPORTS_DIR / 'results.md', 'w') as f:
-    f.write(md_content)
-
-print("Enhanced metrics and graphs generated.")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument('logs', nargs='+', help='Log files to analyze')
+    args = parser.parse_args()
+    
+    for lp in args.logs:
+        analyze_log(lp)

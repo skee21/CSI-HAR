@@ -28,7 +28,7 @@ from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 
 # Import custom modules
-from dsp_pipeline import CSIDenoisePipeline
+from dsp_pipeline_backup_hampel import CSIDenoisePipeline
 from feature_engineering import RecurrencePlotTransformer
 from model import CSIActivityCNN
 
@@ -58,6 +58,11 @@ STATE_INIT_WALK = 2
 STATE_RECORD_WALK = 3
 STATE_RETRAIN = 4
 STATE_INFERENCE = 5
+STATE_TEST_INIT_EMPTY = 6
+STATE_TEST_EMPTY = 7
+STATE_TEST_INIT_WALK = 8
+STATE_TEST_WALK = 9
+STATE_TEST_COMPLETE = 10
 
 STATE_NAMES = {
     STATE_INIT_EMPTY: 'INIT_EMPTY',
@@ -66,10 +71,18 @@ STATE_NAMES = {
     STATE_RECORD_WALK: 'RECORD_WALK',
     STATE_RETRAIN: 'RETRAIN',
     STATE_INFERENCE: 'INFERENCE',
+    STATE_TEST_INIT_EMPTY: 'TEST_INIT_EMPTY',
+    STATE_TEST_EMPTY: 'TEST_EMPTY',
+    STATE_TEST_INIT_WALK: 'TEST_INIT_WALK',
+    STATE_TEST_WALK: 'TEST_WALK',
+    STATE_TEST_COMPLETE: 'TEST_COMPLETE',
 }
 
+import threading
+test_active = threading.Event()
 
-def setup_logging():
+
+def setup_logging(is_mock=False):
     """Configure persistent file logging for each session.
 
     Creates a timestamped log file in the ``logs/`` directory at the project
@@ -77,7 +90,9 @@ def setup_logging():
     appear in stdout as before.
     """
     log_dir = Path(__file__).parent / 'logs'
-    log_dir.mkdir(exist_ok=True)
+    if is_mock:
+        log_dir = log_dir / 'test'
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     session_ts = datetime.now().strftime('%Y%m%d_%H%M%S')
     log_file = log_dir / f'session_{session_ts}.log'
@@ -117,10 +132,53 @@ def parse_csi(csi_line: str):
             return None
         imaginary = raw[0::2]
         real = raw[1::2]
-        return real + 1j * imaginary
+        complex_csi = real + 1j * imaginary
+        return complex_csi  # Hampel pipeline expects complex input
     except (IndexError, ValueError):
         return None
 
+
+class MockSerialReaderThread(QThread):
+    new_data = pyqtSignal(float, np.ndarray)
+    log_message = pyqtSignal(str)
+
+    def __init__(self, state_getter, parent=None):
+        super().__init__(parent)
+        self.running = True
+        self.state_getter = state_getter
+        self.packet_count = 0
+
+    def run(self):
+        start_time = time.time()
+        self.log_message.emit('[MOCK_SERIAL] Started mock serial generator...')
+        while self.running:
+            now = time.time()
+            elapsed = now - start_time
+            current_st = self.state_getter()
+            is_walking = (current_st == 3) # STATE_RECORD_WALK
+            
+            if is_walking:
+                noise = (np.random.randn(64) * 0.1) + 1j * (np.random.randn(64) * 0.1)
+            else:
+                noise = (np.random.randn(64) * 0.001) + 1j * (np.random.randn(64) * 0.001)
+                
+            agc = np.random.uniform(0.5, 1.5)
+            packet = noise * agc
+            
+            if is_walking:
+                sine = np.sin(2 * np.pi * 1.5 * elapsed)
+                packet[:32] += sine
+                packet[32:] -= sine
+            
+            self.new_data.emit(now, packet)  # Emit complex data for Hampel pipeline
+            self.packet_count += 1
+            if self.packet_count % 100 == 0:
+                self.log_message.emit(f'[MOCK_SERIAL] Generated 100 packets. Mode: {"WALKING" if is_walking else "EMPTY"}')
+            time.sleep(0.01)
+
+    def stop(self):
+        self.running = False
+        self.wait()
 
 class SerialReaderThread(QThread):
     new_data = pyqtSignal(float, np.ndarray)
@@ -207,12 +265,18 @@ class RetrainingThread(QThread):
         try:
             self.progress.emit(f"Merged: {len(self.empty_images)} Empty, {len(self.walk_images)} Walk")
             
-            X_all = np.vstack([self.empty_images, self.walk_images])
+            X_all = np.vstack([self.empty_images, self.walk_images]) if len(self.empty_images) + len(self.walk_images) > 0 else np.empty((0, 1, 64, 64))
             y_all = np.concatenate([
                 np.zeros(len(self.empty_images), dtype=np.int64),
                 np.ones(len(self.walk_images), dtype=np.int64),
             ])
             
+            if len(y_all) == 0:
+                self.progress.emit("No samples collected. Skipping retrain.")
+                self.model.eval()
+                self.finished_training.emit()
+                return
+
             # Weighted Random Sampler
             class_counts = np.bincount(y_all, minlength=2)
             weights = 1.0 / np.maximum(class_counts, 1)
@@ -229,20 +293,17 @@ class RetrainingThread(QThread):
             )
             dataloader = DataLoader(dataset, batch_size=32, sampler=sampler)
             
-            # Reset Classifier Weights
-            for module in self.model.classifier:
-                if isinstance(module, nn.Linear):
-                    module.reset_parameters()
-                    
-            device = torch.device('cuda:0')
+            # Fine-tune the pre-trained model (do NOT reset the classifier)
+            device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
             self.model.to(device)
             self.model.train()
             
-            optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-3)
+            # Use a smaller learning rate to prevent catastrophic forgetting
+            optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-4)
             # Empty bias: penalize errors on Empty (label 0) 2.5x more,
             # forcing the model to default to Empty unless highly confident
             criterion = nn.CrossEntropyLoss(
-                weight=torch.tensor([1.0, 1.0]).to(device)
+                weight=torch.tensor([1.2, 1.0]).to(device)
             )
             
             epochs = 25
@@ -271,7 +332,8 @@ CL_WAKE_INTERVAL_S = 60      # seconds between background training checks
 CL_MIN_SAMPLES = 50          # minimum pseudo-labeled frames to trigger training
 CL_REPLAY_FRAC = 0.5         # fraction of batch that comes from replay buffer
 CL_QUEUE_MAXLEN = 500        # max capacity of the pseudo-label queue
-ENTROPY_GATE_THRESHOLD = 0.90  # P(empty) must exceed this to pseudo-label
+EMPTY_PSEUDO_LABEL_THRESHOLD = 0.95
+CL_MIN_STABLE_FRAMES = 5  # P(empty) must exceed this to pseudo-label
 
 
 class ContinualLearningThread(threading.Thread):
@@ -292,12 +354,13 @@ class ContinualLearningThread(threading.Thread):
           inference loop is never blocked for more than a few milliseconds.
     """
 
-    def __init__(self, model, model_lock, cl_queue, replay_empty,
+    def __init__(self, model, model_lock, cl_queue, cl_queue_lock, replay_empty,
                  replay_walk, device, logger):
         super().__init__(daemon=True)
         self.model = model              # reference to the LIVE inference model
         self.model_lock = model_lock
         self.cl_queue = cl_queue        # deque of (1, 64, 64) numpy RP tensors
+        self.cl_queue_lock = cl_queue_lock
         self.replay_empty = replay_empty  # numpy array (N, 1, 64, 64)
         self.replay_walk = replay_walk    # numpy array (N, 1, 64, 64)
         self.device = device
@@ -318,21 +381,22 @@ class ContinualLearningThread(threading.Thread):
                     return
                 time.sleep(0.1)
 
-            n_available = len(self.cl_queue)
-            if n_available < CL_MIN_SAMPLES:
-                self.logger.debug(
-                    f'[CONTINUAL LEARNING] Only {n_available}/{CL_MIN_SAMPLES} '
-                    f'confident frames queued. Skipping.'
-                )
-                continue
+            with self.cl_queue_lock:
+                n_available = len(self.cl_queue)
+                if n_available < CL_MIN_SAMPLES:
+                    self.logger.debug(
+                        f'[CONTINUAL LEARNING] Only {n_available}/{CL_MIN_SAMPLES} '
+                        f'confident frames queued. Skipping.'
+                    )
+                    continue
 
-            # Drain the queue
-            new_samples = []
-            while self.cl_queue:
-                try:
-                    new_samples.append(self.cl_queue.popleft())
-                except IndexError:
-                    break
+                # Drain the queue
+                new_samples = []
+                while self.cl_queue:
+                    try:
+                        new_samples.append(self.cl_queue.popleft())
+                    except IndexError:
+                        break
 
             n_new = len(new_samples)
             if n_new < CL_MIN_SAMPLES:
@@ -391,11 +455,27 @@ class ContinualLearningThread(threading.Thread):
             f'{len(X_replay)} replay = {len(X_all)} total samples.'
         )
 
+        if len(y_all) == 0:
+            self.logger.warning("[CONTINUAL LEARNING] No samples to train on. Skipping epoch.")
+            return
+
+        # Balance CL training dataset using WeightedRandomSampler
+        class_counts = np.bincount(y_all, minlength=2)
+        self.logger.info(f"[CONTINUAL LEARNING] CL dataset class counts: EMPTY={class_counts[0]}, WALKING={class_counts[1]}")
+        weights_arr = 1.0 / np.maximum(class_counts, 1.0)
+        sample_weights = weights_arr[y_all]
+
+        sampler = torch.utils.data.WeightedRandomSampler(
+            weights=sample_weights,
+            num_samples=len(sample_weights),
+            replacement=True,
+        )
+
         dataset = TensorDataset(
             torch.tensor(X_all, dtype=torch.float32),
             torch.tensor(y_all, dtype=torch.long),
         )
-        dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
+        dataloader = DataLoader(dataset, batch_size=32, sampler=sampler)
 
         # Deep-copy model under lock (prevents race with inference forward pass)
         with self.model_lock:
@@ -404,9 +484,10 @@ class ContinualLearningThread(threading.Thread):
         training_model.to(self.device)
         training_model.train()
 
-        optimizer = torch.optim.Adam(training_model.parameters(), lr=5e-4)
+        optimizer = torch.optim.Adam(training_model.parameters(), lr=1e-4)
+        self.logger.info('[CONTINUAL LEARNING] Optimizer learning rate set to 1e-4')
         criterion = nn.CrossEntropyLoss(
-            weight=torch.tensor([1.0, 1.0]).to(self.device)
+            weight=torch.tensor([1.2, 1.0]).to(self.device)
         )
 
         epoch_loss = 0.0
@@ -434,15 +515,18 @@ class ContinualLearningThread(threading.Thread):
         )
 
 class Dashboard(QMainWindow):
-    def __init__(self, calib_duration=120):
+    def __init__(self, calib_duration=120, is_test_mode=False):
         super().__init__()
+        self.is_test_mode = is_test_mode
+        self.test_duration_empty = 0
+        self.test_duration_walk = 0
         self.setWindowTitle("CSI Activity Recognition - Live Inference")
         self.resize(1400, 900)
         
         self.apply_theme()
         
         # Persistent logging
-        self.logger, self.log_file = setup_logging()
+        self.logger, self.log_file = setup_logging(is_mock=getattr(self, 'is_mock', False))
         self.session_start_time = time.time()
 
         # Calibration duration (seconds) -- configurable via CLI or GUI prompt
@@ -469,6 +553,9 @@ class Dashboard(QMainWindow):
         # Continual Learning infrastructure
         self.model_lock = threading.Lock()
         self.continual_learning_queue = deque(maxlen=CL_QUEUE_MAXLEN)
+        self.cl_queue_lock = threading.Lock()
+        self.cl_candidates = []
+        self.cl_cooldown = 0
         self.replay_empty = None   # populated after calibration
         self.replay_walk = None    # populated after calibration
         self.cl_thread = None
@@ -483,7 +570,16 @@ class Dashboard(QMainWindow):
             self.log_terminal.append(msg)
         self.log_buffer = None
         
-        self.serial_thread = SerialReaderThread(SERIAL_PORT_RX, SERIAL_PORT_TX, BAUD_RATE)
+        import sys
+        args = parser.parse_args() if 'parser' in locals() else None # Hacky way to get args, but better is to pass args to App. Actually, let's just parse args globally or use sys.argv.
+        is_mock = '--mock' in sys.argv
+        self.is_mock = is_mock
+        if is_mock:
+            # Try to get calib_duration from argv
+            calib_dur = 120
+            self.serial_thread = MockSerialReaderThread(state_getter=lambda: self.state)
+        else:
+            self.serial_thread = SerialReaderThread(SERIAL_PORT_RX, SERIAL_PORT_TX, BAUD_RATE)
         self.serial_thread.new_data.connect(self.on_new_data)
         self.serial_thread.log_message.connect(self.append_log)
         
@@ -512,6 +608,13 @@ class Dashboard(QMainWindow):
         else:
             self.calib_duration = self._cli_calib_duration
         self.append_log(f"Calibration duration set to {self.calib_duration}s")
+        
+        if self.is_test_mode:
+            t_empty, ok1 = QInputDialog.getInt(self, "Test Setup", "Enter Test Duration for EMPTY (seconds):", value=60, min=1, max=3600)
+            self.test_duration_empty = t_empty if ok1 else 60
+            t_walk, ok2 = QInputDialog.getInt(self, "Test Setup", "Enter Test Duration for WALKING (seconds):", value=60, min=1, max=3600)
+            self.test_duration_walk = t_walk if ok2 else 60
+            self.append_log(f"Test durations set: Empty={self.test_duration_empty}s, Walk={self.test_duration_walk}s")
 
         # Now start hardware and state machine
         self.state_start_time = time.time()
@@ -561,8 +664,6 @@ class Dashboard(QMainWindow):
             self.dsp_pipeline = CSIDenoisePipeline.load(
                 self.base_dir / 'models' / 'dsp_pipeline.pkl'
             )
-            # HARDWARE FIX: Force 2.5Hz cutoff to obey 6Hz hardware Nyquist limit
-            self.dsp_pipeline.cutoff_hz = 2.5
                 
             self._load_log("Loading Feature Transformer...")
             self.rp_transformer = RecurrencePlotTransformer(
@@ -570,7 +671,7 @@ class Dashboard(QMainWindow):
             )
             
             self._load_log("Loading CNN Model...")
-            self.device = torch.device('cuda:0')
+            self.device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
             self.model = CSIActivityCNN(num_classes=2)
             self.model.load_state_dict(torch.load(
                 self.base_dir / 'models' / 'csi_activity_cnn.pth',
@@ -810,6 +911,46 @@ class Dashboard(QMainWindow):
             # UI updated via signals
             pass
             
+        elif self.state == STATE_TEST_INIT_EMPTY:
+            test_active.set()
+            left = 5 - int(elapsed)
+            self.update_alert(f"TEST: PLEASE LEAVE THE ROOM. STARTING IN {left}s...")
+            if elapsed >= 5:
+                self.prediction_buffer.clear()
+                self.state = STATE_TEST_EMPTY
+                self.state_start_time = now
+                
+        elif self.state == STATE_TEST_EMPTY:
+            left = self.test_duration_empty - int(elapsed)
+            self.update_alert(f"TESTING EMPTY... {left}s left", text_color="#2196F3")
+            if elapsed >= self.test_duration_empty:
+                self.state = STATE_TEST_INIT_WALK
+                self.state_start_time = now
+            self.run_inference()
+            
+        elif self.state == STATE_TEST_INIT_WALK:
+            left = 5 - int(elapsed)
+            self.update_alert(f"TEST: PLEASE WALK. STARTING IN {left}s...")
+            if elapsed >= 5:
+                self.prediction_buffer.clear()
+                self.state = STATE_TEST_WALK
+                self.state_start_time = now
+            
+        elif self.state == STATE_TEST_WALK:
+            left = self.test_duration_walk - int(elapsed)
+            self.update_alert(f"TESTING WALKING... {left}s left", text_color="#FF9800")
+            if elapsed >= self.test_duration_walk:
+                test_active.clear()
+                self.state = STATE_TEST_COMPLETE
+                self.state_start_time = now
+            self.run_inference()
+            
+        elif self.state == STATE_TEST_COMPLETE:
+            if getattr(self, '_report_generated', False) is False:
+                self.update_alert("CONTROLLED TEST COMPLETE. SAVING METRICS...", text_color="#4CAF50")
+                self.generate_test_report()
+                self._report_generated = True
+            
         elif self.state == STATE_INFERENCE:
             self.run_inference()
 
@@ -818,9 +959,14 @@ class Dashboard(QMainWindow):
         self.append_log(msg)
         
     def on_retrain_finished(self):
-        self.state = STATE_INFERENCE
-        self.state_start_time = time.time()
-        self.append_log("Inference Mode Started.")
+        if self.is_test_mode:
+            self.state = STATE_TEST_INIT_EMPTY
+            self.state_start_time = time.time()
+            self.append_log("Test Mode: Initializing EMPTY test...")
+        else:
+            self.state = STATE_INFERENCE
+            self.state_start_time = time.time()
+            self.append_log("Inference Mode Started.")
 
         # Populate replay buffers for Continual Learning
         self.replay_empty = self.empty_images.copy() if self.empty_images is not None else np.empty((0, 1, 64, 64))
@@ -831,6 +977,7 @@ class Dashboard(QMainWindow):
             model=self.model,
             model_lock=self.model_lock,
             cl_queue=self.continual_learning_queue,
+            cl_queue_lock=self.cl_queue_lock,
             replay_empty=self.replay_empty,
             replay_walk=self.replay_walk,
             device=self.device,
@@ -929,33 +1076,68 @@ class Dashboard(QMainWindow):
             with self.model_lock:
                 logits = self.model(tensor_input)
             probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
-            # Confidence thresholding: only predict Walking if prob > 0.75
-            if probs[1] > WALKING_CONFIDENCE_THRESHOLD:
-                pred_idx = 1
-            else:
+            
+            mti_energy = float(np.mean(np.var(pca_features, axis=0)))
+            
+            # Physical DSP Override: Energy too low to be human walking
+            if mti_energy < 0.0120:
                 pred_idx = 0
+            else:
+                # Confidence thresholding: only predict Walking if prob > 0.55
+                if probs[1] > WALKING_CONFIDENCE_THRESHOLD:
+                    pred_idx = 1
+                else:
+                    pred_idx = 0
 
         # Shannon Entropy of the 2-class probability distribution
         eps = 1e-9
         entropy = -(probs[0] * math.log2(probs[0] + eps)
                      + probs[1] * math.log2(probs[1] + eps))
 
-        # 90% Confidence Gate: pseudo-label highly-confident Empty frames
-        if probs[0] > ENTROPY_GATE_THRESHOLD:
-            self.continual_learning_queue.append(images[0])  # (1, 64, 64) RP tensor
-        elif np.random.rand() < 0.02:
-            # Gate Miss Telemetry: random 2% chance to log misses
-            self.logger.debug(f"[GATE MISS] p_empty={probs[0]:.4f}, entropy={entropy:.4f}")
-
         self.prediction_buffer.append(pred_idx)
         votes = np.bincount(list(self.prediction_buffer), minlength=2)
         debounced_pred = int(np.argmax(votes))
+
+        gt_label = None
+        test_phase = None
+        if getattr(self, 'state', STATE_INFERENCE) in [STATE_TEST_INIT_EMPTY, STATE_TEST_EMPTY, STATE_TEST_INIT_WALK, STATE_TEST_WALK]:
+            test_phase = STATE_NAMES.get(self.state)
+            if self.state == STATE_TEST_EMPTY:
+                gt_label = "EMPTY"
+            elif self.state == STATE_TEST_WALK:
+                gt_label = "WALKING"
+
+        # Temporal CL Gate
+        if self.cl_cooldown > 0:
+            self.cl_cooldown -= 1
+        else:
+            reason = None
+            if pred_idx != 0:
+                reason = "walking_prediction"
+            elif debounced_pred != 0:
+                reason = "debounced_walking"
+            elif mti_energy >= 0.0120:
+                reason = "energy_above_threshold"
+            elif probs[0] < EMPTY_PSEUDO_LABEL_THRESHOLD:
+                reason = "empty_confidence_below_threshold"
+                
+            is_stable_empty = (reason is None)
+            
+            if is_stable_empty:
+                self.cl_candidates.append(images[0])
+                if len(self.cl_candidates) >= CL_MIN_STABLE_FRAMES:
+                    with self.cl_queue_lock:
+                        self.continual_learning_queue.append(self.cl_candidates[-1])
+                    self.logger.info(f"[CL GATE] Accepted pseudo-label (run length {len(self.cl_candidates)})")
+                    self.cl_candidates.clear()
+                    self.cl_cooldown = CL_MIN_STABLE_FRAMES
+            else:
+                if len(self.cl_candidates) > 0:
+                    self.logger.debug(f"[CL GATE] Rejected pending run (length {len(self.cl_candidates)}). Reason: {reason}")
+                self.cl_candidates.clear()
         
         self.inference_count += 1
-        
-        mti_energy = float(np.var(pca_features))
 
-        # Log every inference to file (DEBUG), display only milestones in UI
         infer_data = {
             'n': self.inference_count,
             'raw': LABEL_NAMES[pred_idx],
@@ -965,6 +1147,12 @@ class Dashboard(QMainWindow):
             'mti_energy': round(mti_energy, 4),
             'cl_buffer_size': len(self.continual_learning_queue),
             'pkts': self.packet_count,
+            'ground_truth': gt_label,
+            'test_phase': test_phase,
+            'session_type': "synthetic_mock" if getattr(self, 'is_mock', False) else ("controlled_hardware_test" if getattr(self, 'is_test_mode', False) else "unlabeled_live"),
+            'cl_candidate_run_length': len(self.cl_candidates),
+            'cl_rejection_reason': reason if (self.cl_cooldown == 0 and not is_stable_empty) else None,
+            'cl_cooldown': self.cl_cooldown,
         }
         self.logger.debug(f"INFERENCE {json.dumps(infer_data)}")
 
@@ -976,13 +1164,24 @@ class Dashboard(QMainWindow):
                 f"probs=[{probs[0]:.2f}, {probs[1]:.2f}] | "
                 f"pkts={self.packet_count}"
             )
-        
+
         label = LABEL_NAMES[debounced_pred]
         color = COLORS[label]
         text = f"ROOM {label}" if label == 'EMPTY' else f"HUMAN {label}"
-        self.update_alert(text, text_color=color)
+        if getattr(self, 'state', STATE_INFERENCE) == STATE_INFERENCE:
+            self.update_alert(text, text_color=color)
             
         self.update_ui_plots(window_amps, pca_features, probs)
+
+    def generate_test_report(self):
+        import analyze_logs
+        res_dir = Path(__file__).parent / 'results' / f"test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        res_dir.mkdir(parents=True, exist_ok=True)
+        summary_md, metrics = analyze_logs.generate_report_from_log(self.log_file)
+        with open(res_dir / 'summary.md', 'w') as f:
+            f.write(summary_md)
+        self.append_log(f"Test metrics saved to {res_dir}")
+        print(f"\n--- TEST METRICS ---\n{summary_md}\n--------------------\n")
 
     def closeEvent(self, event):
         # Stop Continual Learning thread
@@ -1006,20 +1205,37 @@ if __name__ == '__main__':
     import argparse
 
     parser = argparse.ArgumentParser(description='CSI-HAR Live Inference')
+    parser.add_argument('--mock', action='store_true', help='Use mock serial data generator')
     parser.add_argument('--headless', action='store_true',
                         help='Run in terminal-only mode (no PyQt5 GUI)')
     parser.add_argument('--duration', type=int, default=0,
                         help='Headless: stop after N seconds of inference (0=unlimited)')
     parser.add_argument('--calib-duration', type=int, default=120,
                         help='Calibration recording duration in seconds (default: 120)')
+    parser.add_argument('--test', action='store_true',
+                        help='Enable controlled hardware validation mode')
     cli_args = parser.parse_args()
     calib_dur = max(1, cli_args.calib_duration)
+    
+    # Global flag for test mode
+    is_test_mode = cli_args.test
+    test_dur_empty = 0
+    test_dur_walk = 0
+    
+    if is_test_mode and cli_args.headless:
+        try:
+            test_dur_empty = int(input("Enter Test Duration for EMPTY (seconds): "))
+            test_dur_walk = int(input("Enter Test Duration for WALKING (seconds): "))
+        except ValueError:
+            print("Invalid input. Defaulting to 60s.")
+            test_dur_empty = 60
+            test_dur_walk = 60
 
     if cli_args.headless:
         # ── Headless Mode ──────────────────────────────────────────────
         import signal
 
-        logger, log_file = setup_logging()
+        logger, log_file = setup_logging(is_mock=cli_args.mock)
         logger.info('=== HEADLESS MODE ===')
 
         base_dir = Path(__file__).parent
@@ -1027,7 +1243,6 @@ if __name__ == '__main__':
         # Load models
         logger.info('Loading DSP Pipeline...')
         dsp_pipeline = CSIDenoisePipeline.load(base_dir / 'models' / 'dsp_pipeline.pkl')
-        dsp_pipeline.cutoff_hz = 2.5
 
         logger.info('Loading Feature Transformer...')
         rp_transformer = RecurrencePlotTransformer(window_size=200, stride=200, output_size=64)
@@ -1051,10 +1266,14 @@ if __name__ == '__main__':
         recording = [False]
         running = [True]
         packet_count = [0]
+        current_state = [STATE_INIT_EMPTY]
 
         # Continual Learning infrastructure (headless)
         model_lock = threading.Lock()
         cl_queue = deque(maxlen=CL_QUEUE_MAXLEN)
+        cl_queue_lock = threading.Lock()
+        cl_candidates = []
+        cl_cooldown = [0]
         cl_thread_ref = [None]
 
         def serial_reader():
@@ -1124,8 +1343,7 @@ if __name__ == '__main__':
                     rel = w_t - w_t[0]
                     filt, _ = dsp_pipeline.preprocess(w_a, rel)
                     pca_feat = dsp_pipeline.pca.transform(filt)
-                    std_c = np.clip(np.std(pca_feat, axis=0), a_min=1.0, a_max=None)
-                    pca_feat = (pca_feat - np.mean(pca_feat, axis=0)) / std_c
+
                     target = int(WINDOW_SECONDS * dsp_pipeline.target_fs)
                     if pca_feat.shape[0] > target:
                         pca_feat = pca_feat[-target:]
@@ -1138,8 +1356,48 @@ if __name__ == '__main__':
                 t_curr += STRIDE_SECONDS
             return np.array(images)
 
+        def mock_serial_reader():
+            start_time = time.time()
+            logger.info('[MOCK_SERIAL] Started mock serial generator...')
+            while running[0]:
+                now = time.time()
+                elapsed = now - start_time
+                if current_state[0] == STATE_RECORD_WALK:
+                    is_walking = True
+                elif current_state[0] == STATE_RECORD_EMPTY:
+                    is_walking = False
+                elif current_state[0] == STATE_INFERENCE:
+                    is_walking = int(elapsed) % 30 >= 15
+                else:
+                    is_walking = False
+                
+                if is_walking:
+                    noise = (np.random.randn(64) * 0.1) + 1j * (np.random.randn(64) * 0.1)
+                else:
+                    noise = (np.random.randn(64) * 0.001) + 1j * (np.random.randn(64) * 0.001)
+                    
+                agc = np.random.uniform(0.5, 1.5)
+                packet = noise * agc
+                
+                if is_walking:
+                    sine = np.sin(2 * np.pi * 1.5 * elapsed) * 5.0
+                    packet[0:16] += sine
+                    
+                amp_buffer.append(packet)  # Complex data for Hampel pipeline
+                time_buffer.append(now)
+                
+                if recording[0]:
+                    calib_amps.append(packet)  # Complex data for Hampel pipeline
+                    calib_times.append(now)
+                    
+                packet_count[0] += 1
+                time.sleep(0.01)
+
         # Start serial thread
-        reader_thread = threading.Thread(target=serial_reader, daemon=True)
+        if cli_args.mock:
+            reader_thread = threading.Thread(target=mock_serial_reader, daemon=True)
+        else:
+            reader_thread = threading.Thread(target=serial_reader, daemon=True)
         reader_thread.start()
 
         # Handle Ctrl+C
@@ -1148,7 +1406,7 @@ if __name__ == '__main__':
         signal.signal(signal.SIGINT, signal_handler)
 
         # ── State Machine (blocking loop) ──────────────────────────────
-        state = STATE_INIT_EMPTY
+        current_state[0] = STATE_INIT_EMPTY
         state_start = time.time()
         prediction_buffer = deque(maxlen=DEBOUNCE_BUFFER_SIZE)
         inference_count = 0
@@ -1164,7 +1422,7 @@ if __name__ == '__main__':
                 now = time.time()
                 elapsed = now - state_start
 
-                if state == STATE_INIT_EMPTY:
+                if current_state[0] == STATE_INIT_EMPTY:
                     left = max(0, 5 - int(elapsed))
                     print(f'\r  CALIBRATION: Leave the room. Recording in {left}s...   ',
                           end='', flush=True)
@@ -1173,11 +1431,11 @@ if __name__ == '__main__':
                         calib_times.clear()
                         calib_amps.clear()
                         recording[0] = True
-                        state = STATE_RECORD_EMPTY
+                        current_state[0] = STATE_RECORD_EMPTY
                         state_start = now
                         logger.info('STATE -> RECORD_EMPTY')
 
-                elif state == STATE_RECORD_EMPTY:
+                elif current_state[0] == STATE_RECORD_EMPTY:
                     left = max(0, calib_dur - int(elapsed))
                     print(f'\r  RECORDING EMPTY BASELINE... {left}s left  '
                           f'[{len(calib_amps)} pkts]   ', end='', flush=True)
@@ -1187,16 +1445,22 @@ if __name__ == '__main__':
                         if len(calib_amps) == 0:
                             logger.warning('0 packets during empty recording! Retrying.')
                             print('  ERROR: 0 packets received. Restarting calibration.')
-                            state = STATE_INIT_EMPTY
+                            current_state[0] = STATE_INIT_EMPTY
                             state_start = now
                             continue
                         empty_images = extract_features(calib_times, calib_amps)
+                        if len(empty_images) == 0:
+                            logger.warning('0 Empty images extracted! Retrying.')
+                            print('  ERROR: 0 Empty images extracted. Restarting calibration.')
+                            current_state[0] = STATE_INIT_EMPTY
+                            state_start = now
+                            continue
                         logger.info(f'Extracted {len(empty_images)} Empty images.')
                         print(f'  Extracted {len(empty_images)} Empty images.')
-                        state = STATE_INIT_WALK
+                        current_state[0] = STATE_INIT_WALK
                         state_start = now
 
-                elif state == STATE_INIT_WALK:
+                elif current_state[0] == STATE_INIT_WALK:
                     left = max(0, 5 - int(elapsed))
                     print(f'\r  CALIBRATION: Start walking. Recording in {left}s...   ',
                           end='', flush=True)
@@ -1205,11 +1469,11 @@ if __name__ == '__main__':
                         calib_times.clear()
                         calib_amps.clear()
                         recording[0] = True
-                        state = STATE_RECORD_WALK
+                        current_state[0] = STATE_RECORD_WALK
                         state_start = now
                         logger.info('STATE -> RECORD_WALK')
 
-                elif state == STATE_RECORD_WALK:
+                elif current_state[0] == STATE_RECORD_WALK:
                     left = max(0, calib_dur - int(elapsed))
                     print(f'\r  RECORDING WALKING DATA... {left}s left  '
                           f'[{len(calib_amps)} pkts]   ', end='', flush=True)
@@ -1219,81 +1483,87 @@ if __name__ == '__main__':
                         if len(calib_amps) == 0:
                             logger.warning('0 packets during walk recording! Retrying.')
                             print('  ERROR: 0 packets received. Restarting calibration.')
-                            state = STATE_INIT_EMPTY
+                            current_state[0] = STATE_INIT_EMPTY
                             state_start = now
                             continue
                         walk_images = extract_features(calib_times, calib_amps)
+                        if len(walk_images) == 0:
+                            logger.warning('0 Walking images extracted! Retrying.')
+                            print('  ERROR: 0 Walking images extracted. Restarting calibration.')
+                            current_state[0] = STATE_INIT_EMPTY
+                            state_start = now
+                            continue
                         logger.info(f'Extracted {len(walk_images)} Walking images.')
                         print(f'  Extracted {len(walk_images)} Walking images.')
-                        state = STATE_RETRAIN
+                        current_state[0] = STATE_RETRAIN
                         state_start = now
 
-                elif state == STATE_RETRAIN:
+                elif current_state[0] == STATE_RETRAIN:
                     print('  FINE-TUNING NEURAL NETWORK...')
                     logger.info('STATE -> RETRAIN')
                     try:
-                        X_all = np.vstack([empty_images, walk_images])
+                        X_all = np.vstack([empty_images, walk_images]) if len(empty_images) + len(walk_images) > 0 else np.empty((0, 1, 64, 64))
                         y_all = np.concatenate([
                             np.zeros(len(empty_images), dtype=np.int64),
                             np.ones(len(walk_images), dtype=np.int64),
                         ])
-                        logger.info(f'Merged: {len(empty_images)} Empty, '
-                                    f'{len(walk_images)} Walk')
+                        
+                        print(f'  Merged: {len(empty_images)} Empty, {len(walk_images)} Walk')
+                        logger.info(f'Merged: {len(empty_images)} Empty, {len(walk_images)} Walk')
 
-                        class_counts = np.bincount(y_all, minlength=2)
-                        weights = 1.0 / np.maximum(class_counts, 1)
-                        sample_weights = weights[y_all]
-                        sampler = WeightedRandomSampler(
-                            weights=sample_weights, num_samples=len(sample_weights),
-                            replacement=True)
+                        if len(y_all) == 0:
+                            print('  No samples collected. Skipping retrain.')
+                            logger.info('No samples collected. Skipping retrain.')
+                        else:
+                            class_counts = np.bincount(y_all, minlength=2)
+                            weights = 1.0 / np.maximum(class_counts, 1)
+                            sample_weights = weights[y_all]
+                            sampler = WeightedRandomSampler(
+                                weights=sample_weights, num_samples=len(sample_weights),
+                                replacement=True)
 
-                        dataset = TensorDataset(
-                            torch.tensor(X_all, dtype=torch.float32),
-                            torch.tensor(y_all, dtype=torch.long))
-                        dataloader = DataLoader(dataset, batch_size=32, sampler=sampler)
+                            dataset = TensorDataset(
+                                torch.tensor(X_all, dtype=torch.float32),
+                                torch.tensor(y_all, dtype=torch.long))
+                            dataloader = DataLoader(dataset, batch_size=32, sampler=sampler)
 
-                        for module in model.classifier:
-                            if isinstance(module, nn.Linear):
-                                module.reset_parameters()
+                            for module in model.classifier:
+                                if isinstance(module, nn.Linear):
+                                    module.reset_parameters()
 
-                        model.to(device)
-                        model.train()
-                        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-                        # Empty bias: penalize errors on Empty (label 0) 2.5x more
-                        criterion = nn.CrossEntropyLoss(
-                            weight=torch.tensor([1.0, 1.0]).to(device)
-                        )
+                            model.to(device)
+                            model.train()
+                            optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+                            # Empty bias: penalize errors on Empty (label 0) 2.5x more
+                            criterion = nn.CrossEntropyLoss(
+                                weight=torch.tensor([1.2, 1.0]).to(device)
+                            )
 
-                        for epoch in range(25):
-                            for bx, by in dataloader:
-                                bx, by = bx.to(device), by.to(device)
-                                optimizer.zero_grad()
-                                loss = criterion(model(bx), by)
-                                loss.backward()
-                                optimizer.step()
-                            print(f'    Epoch {epoch+1}/25  loss={loss.item():.4f}')
-                            logger.info(f'Retrain epoch {epoch+1}/25 loss={loss.item():.4f}')
+                            for epoch in range(25):
+                                for bx, by in dataloader:
+                                    bx, by = bx.to(device), by.to(device)
+                                    optimizer.zero_grad()
+                                    loss = criterion(model(bx), by)
+                                    loss.backward()
+                                    optimizer.step()
+                                print(f'    Epoch {epoch+1}/25  loss={loss.item():.4f}')
+                                logger.info(f'Retrain epoch {epoch+1}/25 loss={loss.item():.4f}')
 
-                        model.eval()
-                        logger.info('Transfer Learning Complete!')
-                        print('  Transfer Learning Complete!')
+                            model.eval()
+                            logger.info('Transfer Learning Complete!')
+                            print('  Transfer Learning Complete!')
                     except Exception as e:
                         logger.error(f'Retraining error: {e}')
                         print(f'  RETRAINING ERROR: {e}')
 
-                    state = STATE_INFERENCE
-                    state_start = now
-                    logger.info('STATE -> INFERENCE')
-                    print('\n  LIVE INFERENCE STARTED')
-                    print('  ' + '-' * 50)
-
-                    # Start Continual Learning background thread
-                    replay_empty = empty_images.copy()
-                    replay_walk = walk_images.copy()
+                    # Start Continual Learning background thread FIRST (it handles its own pausing)
+                    replay_empty = empty_images.copy() if 'empty_images' in locals() else np.empty((0, 1, 64, 64))
+                    replay_walk = walk_images.copy() if 'walk_images' in locals() else np.empty((0, 1, 64, 64))
                     cl_thread_ref[0] = ContinualLearningThread(
                         model=model,
                         model_lock=model_lock,
                         cl_queue=cl_queue,
+                        cl_queue_lock=cl_queue_lock,
                         replay_empty=replay_empty,
                         replay_walk=replay_walk,
                         device=device,
@@ -1302,9 +1572,74 @@ if __name__ == '__main__':
                     cl_thread_ref[0].start()
                     logger.info('[CONTINUAL LEARNING] Background thread launched.')
 
-                elif state == STATE_INFERENCE:
-                    # Check duration limit
-                    if cli_args.duration > 0:
+                    if is_test_mode:
+                        current_state[0] = STATE_TEST_INIT_EMPTY
+                        state_start = now
+                        logger.info('STATE -> TEST_INIT_EMPTY')
+                    else:
+                        current_state[0] = STATE_INFERENCE
+                        state_start = now
+                        logger.info('STATE -> INFERENCE')
+                        print('\n  LIVE INFERENCE STARTED')
+                        print('  ' + '-' * 50)
+                        
+                elif current_state[0] == STATE_TEST_INIT_EMPTY:
+                    test_active.set()
+                    left = max(0, 5 - int(elapsed))
+                    print(f'\r  TEST: Leave the room. Starting EMPTY test in {left}s...   ', end='', flush=True)
+                    if elapsed >= 5:
+                        print()
+                        prediction_buffer.clear()
+                        current_state[0] = STATE_TEST_EMPTY
+                        state_start = now
+                        logger.info('STATE -> TEST_EMPTY')
+                        continue
+                
+                elif current_state[0] == STATE_TEST_INIT_WALK:
+                    left = max(0, 5 - int(elapsed))
+                    print(f'\r  TEST: Start walking. Starting WALK test in {left}s...   ', end='', flush=True)
+                    if elapsed >= 5:
+                        print()
+                        prediction_buffer.clear()
+                        current_state[0] = STATE_TEST_WALK
+                        state_start = now
+                        logger.info('STATE -> TEST_WALK')
+                        continue
+                        
+                elif current_state[0] == STATE_TEST_COMPLETE:
+                    if not getattr(cli_args, '_report_generated', False):
+                        logger.info('STATE -> TEST_COMPLETE')
+                        print('\n  CONTROLLED TEST COMPLETE. SAVING METRICS...')
+                        
+                        import analyze_logs
+                        res_dir = Path(__file__).parent / 'results' / f"test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                        res_dir.mkdir(parents=True, exist_ok=True)
+                        summary_md, _ = analyze_logs.generate_report_from_log(log_file)
+                        with open(res_dir / 'summary.md', 'w') as f:
+                            f.write(summary_md)
+                        logger.info(f"Test metrics saved to {res_dir}")
+                        print(f"\n--- TEST METRICS ---\n{summary_md}\n--------------------\n")
+                        cli_args._report_generated = True
+                        break
+
+                if current_state[0] in (STATE_INFERENCE, STATE_TEST_EMPTY, STATE_TEST_WALK):
+                    if current_state[0] == STATE_TEST_EMPTY:
+                        left = max(0, test_dur_empty - int(elapsed))
+                        if elapsed >= test_dur_empty:
+                            current_state[0] = STATE_TEST_INIT_WALK
+                            state_start = now
+                            logger.info('STATE -> TEST_INIT_WALK')
+                            continue
+                    elif current_state[0] == STATE_TEST_WALK:
+                        left = max(0, test_dur_walk - int(elapsed))
+                        if elapsed >= test_dur_walk:
+                            test_active.clear()
+                            current_state[0] = STATE_TEST_COMPLETE
+                            state_start = now
+                            continue
+                            
+                    # Check duration limit only in normal inference
+                    if current_state[0] == STATE_INFERENCE and cli_args.duration > 0:
                         infer_elapsed = now - state_start
                         if infer_elapsed >= cli_args.duration:
                             logger.info(f'Duration limit ({cli_args.duration}s) reached.')
@@ -1365,30 +1700,68 @@ if __name__ == '__main__':
                         with model_lock:
                             logits = model(tensor_in)
                         probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
-                        # Confidence thresholding: only predict Walking if prob > 0.75
-                        if probs[1] > WALKING_CONFIDENCE_THRESHOLD:
-                            pred_idx = 1
-                        else:
+                        
+                        mti_energy = float(np.mean(np.var(pca_feat, axis=0)))
+                        
+                        # Physical DSP Override: Energy too low to be human walking
+                        if mti_energy < 0.0120:
                             pred_idx = 0
+                        else:
+                            # Confidence thresholding: only predict Walking if prob > 0.55
+                            if probs[1] > WALKING_CONFIDENCE_THRESHOLD:
+                                pred_idx = 1
+                            else:
+                                pred_idx = 0
 
                     # Shannon Entropy of the 2-class probability distribution
                     eps = 1e-9
                     entropy = -(probs[0] * math.log2(probs[0] + eps)
                                  + probs[1] * math.log2(probs[1] + eps))
 
-                    # 90% Confidence Gate: pseudo-label highly-confident Empty frames
-                    if probs[0] > ENTROPY_GATE_THRESHOLD:
-                        cl_queue.append(imgs[0])  # (1, 64, 64) RP tensor
-                    elif np.random.rand() < 0.02:
-                        # Gate Miss Telemetry: random 2% chance to log misses
-                        logger.debug(f"[GATE MISS] p_empty={probs[0]:.4f}, entropy={entropy:.4f}")
-
                     prediction_buffer.append(pred_idx)
                     votes = np.bincount(list(prediction_buffer), minlength=2)
                     debounced = int(np.argmax(votes))
+
+                    gt_label = None
+                    test_phase = None
+                    if current_state[0] in [STATE_TEST_INIT_EMPTY, STATE_TEST_EMPTY, STATE_TEST_INIT_WALK, STATE_TEST_WALK]:
+                        test_phase = STATE_NAMES.get(current_state[0])
+                        if current_state[0] == STATE_TEST_EMPTY:
+                            gt_label = "EMPTY"
+                        elif current_state[0] == STATE_TEST_WALK:
+                            gt_label = "WALKING"
+
+                    # Temporal CL Gate
+                    if cl_cooldown[0] > 0:
+                        cl_cooldown[0] -= 1
+                    else:
+                        reason = None
+                        if pred_idx != 0:
+                            reason = "walking_prediction"
+                        elif debounced != 0:
+                            reason = "debounced_walking"
+                        elif mti_energy >= 0.0120:
+                            reason = "energy_above_threshold"
+                        elif probs[0] < EMPTY_PSEUDO_LABEL_THRESHOLD:
+                            reason = "empty_confidence_below_threshold"
+                            
+                        is_stable_empty = (reason is None)
+                        
+                        if is_stable_empty:
+                            cl_candidates.append(imgs[0])
+                            if len(cl_candidates) >= CL_MIN_STABLE_FRAMES:
+                                with cl_queue_lock:
+                                    cl_queue.append(cl_candidates[-1])
+                                logger.info(f"[CL GATE] Accepted pseudo-label (run length {len(cl_candidates)})")
+                                cl_candidates.clear()
+                                cl_cooldown[0] = CL_MIN_STABLE_FRAMES
+                        else:
+                            if len(cl_candidates) > 0:
+                                logger.debug(f"[CL GATE] Rejected pending run (length {len(cl_candidates)}). Reason: {reason}")
+                            cl_candidates.clear()
                     inference_count += 1
                     
-                    mti_energy = float(np.var(pca_feat))
+                    
 
                     infer_data = {
                         'n': inference_count,
@@ -1399,6 +1772,12 @@ if __name__ == '__main__':
                         'mti_energy': round(mti_energy, 4),
                         'cl_buffer_size': len(cl_queue),
                         'pkts': packet_count[0],
+                        'ground_truth': gt_label,
+                        'test_phase': test_phase,
+                        'session_type': "synthetic_mock" if cli_args.mock else ("controlled_hardware_test" if is_test_mode else "unlabeled_live"),
+                        'cl_candidate_run_length': len(cl_candidates),
+                        'cl_rejection_reason': reason if (cl_cooldown[0] == 0 and not is_stable_empty) else None,
+                        'cl_cooldown': cl_cooldown[0],
                     }
                     logger.debug(f'INFERENCE {json.dumps(infer_data)}')
 
@@ -1426,7 +1805,7 @@ if __name__ == '__main__':
             'total_packets': packet_count[0],
             'total_inferences': inference_count,
             'uptime_seconds': round(uptime, 1),
-            'final_state': STATE_NAMES.get(state, 'UNKNOWN'),
+            'final_state': STATE_NAMES.get(current_state[0], 'UNKNOWN'),
         }
         logger.info(f'SESSION SUMMARY {json.dumps(summary)}')
         logger.info('Session ended.')
@@ -1436,6 +1815,6 @@ if __name__ == '__main__':
     else:
         # ── GUI Mode ───────────────────────────────────────────────────
         app = QApplication(sys.argv)
-        window = Dashboard(calib_duration=calib_dur)
+        window = Dashboard(calib_duration=calib_dur, is_test_mode=is_test_mode)
         window.show()
         sys.exit(app.exec_())

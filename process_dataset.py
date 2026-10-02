@@ -168,7 +168,7 @@ def process_esp32_data(pipeline: CSIDenoisePipeline, data_dir: Path,
     else:
         all_reduced = pipeline.apply_reduce(combined)
 
-    print(f"  After PCA+Scaler: {all_reduced.shape[0]} samples, "
+    print(f"  After PCA: {all_reduced.shape[0]} samples, "
           f"{all_reduced.shape[1]} components")
     if pipeline.pca is not None:
         print(f"  PCA explained variance: {pipeline.pca.explained_variance_ratio_}")
@@ -247,7 +247,7 @@ def process_ieee_data(pipeline_cfg: dict, datasets_dir: Path,
           f"{combined.shape[1]} subcarriers")
 
     all_reduced = ieee_pipeline.fit_reduce(combined)
-    print(f"  After PCA+Scaler: {all_reduced.shape[0]} samples, "
+    print(f"  After PCA: {all_reduced.shape[0]} samples, "
           f"{all_reduced.shape[1]} components")
     if ieee_pipeline.pca is not None:
         print(f"  PCA explained variance: {ieee_pipeline.pca.explained_variance_ratio_}")

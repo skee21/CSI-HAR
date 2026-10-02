@@ -23,11 +23,12 @@ ENV/
 *.tmp
 *.swp
 *.swo
-prompt.md
 .vscode/
 .idea/
 .DS_Store
 build 
+analysis.md
+plan.md
 
 # ESP-IDF
 build/

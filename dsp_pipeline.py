@@ -1,11 +1,12 @@
 """
 dsp_pipeline.py - Phase 2: Digital Signal Processing & Cleansing
 
-A reusable CSI denoising pipeline that processes raw complex CSI data through
-three sequential stages:
-  1. MTI Complex Clutter Rejection (temporal mean subtraction + 1st-order IIR)
-  2. Amplitude Conversion + Time Interpolation (resample to constant 100 Hz)
-  3. Dimensionality Reduction (PCA)
+A reusable CSI denoising pipeline that processes raw amplitude CSI data through
+four sequential stages:
+  1. AGC Normalization (temporal rolling mean per-subcarrier)
+  2. Interpolation (resample to constant 100 Hz)
+  3. MTI Clutter Rejection (1st-order IIR high-pass on uniform data)
+  4. Smoothing (Butterworth low-pass) + PCA dimensionality reduction
 
 Usage (offline batch):
     pipeline = CSIDenoisePipeline(target_fs=100.0, n_components=5)
@@ -17,10 +18,9 @@ Usage (live inference - Phase 5):
 """
 
 import numpy as np
-from scipy.signal import lfilter, butter, filtfilt
+from scipy.signal import lfilter, lfilter_zi, butter, filtfilt
 from scipy.interpolate import interp1d
 from sklearn.decomposition import PCA
-from sklearn.preprocessing import StandardScaler
 import pickle
 from pathlib import Path
 
@@ -32,9 +32,11 @@ class CSIDenoisePipeline:
     """Three-stage CSI denoising and feature-preparation pipeline.
 
     Stages (executed in order):
-        1. MTI Clutter Rejection - phase-aware 1st-order IIR on raw complex data
-        2. Amplitude + Interp    - magnitude conversion and resampling to constant 100 Hz
-        3. PCA                   - reduce subcarrier dimensions to k components
+        1. AGC Normalization  - temporal rolling mean to suppress ESP32 power jumps
+        2. Interpolation      - resample to constant 100 Hz uniform grid
+        3. MTI Clutter Reject - 1st-order IIR high-pass (requires uniform sampling)
+        4. Butterworth Smooth - low-pass to isolate human motion band
+        5. PCA                - reduce subcarrier dimensions to k components
 
     The pipeline exposes a scikit-learn-like API with ``fit_transform`` and
     ``transform`` methods. After fitting, the PCA state can be
@@ -63,7 +65,6 @@ class CSIDenoisePipeline:
 
         # Fitted state (populated by fit_transform)
         self.pca: PCA | None = None
-        self.scaler: StandardScaler | None = None
         self._fitted = False
 
     # ------------------------------------------------------------------
@@ -85,6 +86,19 @@ class CSIDenoisePipeline:
         resampled_ts   : ndarray, shape (M,)
             Uniformly-spaced data at ``self.target_fs`` Hz.
         """
+        # Ensure strict monotonicity: sort by timestamp and remove duplicates
+        sort_idx = np.argsort(timestamps)
+        timestamps = timestamps[sort_idx]
+        amplitudes = amplitudes[sort_idx]
+
+        # Remove duplicate timestamps (keep last value for each timestamp)
+        _, unique_idx = np.unique(timestamps, return_index=True)
+        timestamps = timestamps[unique_idx]
+        amplitudes = amplitudes[unique_idx]
+
+        if len(timestamps) < 2:
+            return amplitudes, timestamps
+
         t0 = timestamps[0]
         t1 = timestamps[-1]
         duration = t1 - t0
@@ -112,6 +126,19 @@ class CSIDenoisePipeline:
         return resampled, new_ts
 
     def _lowpass_filter(self, data: np.ndarray) -> np.ndarray:
+        min_padlen = 16  # minimum samples for filtfilt with butter_order=4
+        if data.shape[0] <= min_padlen:
+            if data.shape[0] < 3:
+                return data  # truly degenerate — can't filter at all
+            # Reflect-pad to reach minimum length, filter, then trim
+            pad_needed = min_padlen - data.shape[0] + 1
+            padded = np.pad(data, ((pad_needed, pad_needed), (0, 0)), mode='reflect')
+            nyq = 0.5 * self.target_fs
+            normal_cutoff = self.cutoff_hz / nyq
+            b, a = butter(self.butter_order, normal_cutoff, btype='low', analog=False)
+            filtered = filtfilt(b, a, padded, axis=0).astype(np.float32)
+            return filtered[pad_needed:pad_needed + data.shape[0]]
+
         nyq = 0.5 * self.target_fs
         normal_cutoff = self.cutoff_hz / nyq
         b, a = butter(self.butter_order, normal_cutoff, btype='low', analog=False)
@@ -120,44 +147,45 @@ class CSIDenoisePipeline:
     # ------------------------------------------------------------------
     # Stage 1: Moving Target Indicator (MTI) Clutter Rejection
     # ------------------------------------------------------------------
-    def remove_clutter(self, complex_data: np.ndarray) -> np.ndarray:
-        """Remove static and slow-periodic clutter via MTI filtering.
+    def remove_clutter(self, amplitudes: np.ndarray) -> np.ndarray:
+        """Remove static and slow-periodic clutter via MTI IIR high-pass.
 
-        Two-step process applied column-wise (per subcarrier) on COMPLEX data:
+        The 1st-order IIR high-pass filter inherently rejects DC and
+        slow-varying clutter (fans, HVAC):
+          Y(t) = X(t) - X(t-1) + alpha * Y(t-1)
+        Implemented via scipy.signal.lfilter with b=[1, -1], a=[1, -alpha].
 
-        1. **Temporal Mean Subtraction** -- removes the static DC component
-           (fixed environment reflections):
-             X_dynamic(t, k) = X(t, k) - mean(X(:, k))
-
-        2. **1st-Order IIR High-Pass (MTI)** -- removes slow-varying
-           periodic disturbances (e.g., spinning fans) by applying a
-           first-order difference filter with exponential feedback:
-             Y(t) = X_dyn(t) - X_dyn(t-1) + alpha * Y(t-1)
-           Implemented via scipy.signal.lfilter with b=[1, -1], a=[1, -alpha].
+        No explicit mean subtraction is performed because the IIR
+        transfer function H(z) = (1 - z^{-1}) / (1 - alpha*z^{-1})
+        has a zero at DC (z=1), making it a natural DC-reject filter.
 
         Parameters
         ----------
-        complex_data : ndarray, shape (N, C)
-            Raw complex CSI data (I + jQ).
+        amplitudes : ndarray, shape (N, C)
+            Amplitude CSI data.
 
         Returns
         -------
         clutter_free : ndarray, shape (N, C)
-            Clutter-rejected complex signal retaining only dynamic human-motion
-            phase and amplitude changes.
+            Clutter-rejected signal retaining only dynamic human-motion
+            amplitude changes.
         """
-        if complex_data.shape[0] < 3:
+        if amplitudes.shape[0] < 3:
             # Too short for meaningful filtering
-            return complex_data
+            return amplitudes
 
-        # Step 1: Temporal Mean Subtraction (remove static DC per subcarrier)
-        x_dynamic = complex_data - np.mean(complex_data, axis=0, keepdims=True)
-
-        # Step 2: 1st-order IIR high-pass (MTI filter)
-        # Transfer function: H(z) = (1 - z^{-1}) / (1 - alpha * z^{-1})
+        # IIR high-pass (MTI filter) — inherently rejects DC
         b = np.array([1.0, -1.0])
         a = np.array([1.0, -self.mti_alpha])
-        clutter_free = lfilter(b, a, x_dynamic, axis=0).astype(np.float32)
+
+        # Compute steady-state initial conditions to eliminate startup transient.
+        # lfilter_zi returns a (max(len(a),len(b))-1,) vector.
+        # We scale it by the first sample value for each subcarrier.
+        zi_base = lfilter_zi(b, a)  # shape: (1,)
+        # Broadcast to (1, C) for column-wise filtering
+        zi = zi_base[:, np.newaxis] * amplitudes[0:1, :]  # shape: (1, C)
+        clutter_free, _ = lfilter(b, a, amplitudes, axis=0, zi=zi)
+        clutter_free = clutter_free.astype(np.float32)
 
         return clutter_free
 
@@ -178,26 +206,50 @@ class CSIDenoisePipeline:
         return self.pca.transform(amplitudes).astype(np.float32)
 
     # ------------------------------------------------------------------
-    # Stage 5: Z-score normalization
-    # ------------------------------------------------------------------
-    def _fit_scaler(self, data: np.ndarray) -> np.ndarray:
-        """Fit StandardScaler and transform."""
-        self.scaler = StandardScaler()
-        return self.scaler.fit_transform(data).astype(np.float32)
-
-    def _apply_scaler(self, data: np.ndarray) -> np.ndarray:
-        """Transform using a previously fitted scaler."""
-        if self.scaler is None:
-            raise RuntimeError(
-                "Scaler has not been fitted. Call fit_transform first."
-            )
-        return self.scaler.transform(data).astype(np.float32)
-
-    # ==================================================================
+# ==================================================================
     # Public API
     # ==================================================================
 
-    def preprocess(self, raw_data: np.ndarray,
+    def _agc_normalize(self, amplitudes: np.ndarray,
+                       window: int = 50) -> np.ndarray:
+        """Suppress packet-to-packet power jumps from ESP32 hardware AGC.
+        
+        Uses a causal temporal rolling mean per-subcarrier (axis=0) so
+        that the relative inter-subcarrier amplitude profile is preserved.
+        For the first `window` samples, uses an expanding mean.
+        
+        Parameters
+        ----------
+        amplitudes : ndarray, shape (N, C)
+        window : int
+            Lookback window in packets for temporal mean.
+            
+        Returns
+        -------
+        normalized : ndarray, shape (N, C)
+        """
+        N = amplitudes.shape[0]
+        if N < 2:
+            return amplitudes
+
+        # Compute causal rolling mean per-subcarrier
+        cumsum = np.cumsum(amplitudes, axis=0)
+        # For index i, rolling mean = cumsum[i] - cumsum[i-window] / window
+        rolling_mean = np.empty_like(amplitudes)
+        for i in range(N):
+            start = max(0, i - window + 1)
+            count = i - start + 1
+            if start == 0:
+                rolling_mean[i] = cumsum[i] / count
+            else:
+                rolling_mean[i] = (cumsum[i] - cumsum[start - 1]) / count
+
+        # Normalize: divide each packet by its temporal rolling mean
+        # This preserves inter-subcarrier ratios while removing slow drift
+        normalized = amplitudes / (rolling_mean + 1e-8)
+        return normalized.astype(np.float32)
+
+    def preprocess(self, amplitudes: np.ndarray,
                    timestamps: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Run preprocessing on a SINGLE contiguous recording.
 
@@ -207,8 +259,8 @@ class CSIDenoisePipeline:
 
         Parameters
         ----------
-        raw_data : ndarray, shape (N, C)
-            Complex CSI data (I + jQ).
+        amplitudes : ndarray, shape (N, C)
+            Amplitude CSI data.
         timestamps : ndarray, shape (N,)
 
         Returns
@@ -216,20 +268,21 @@ class CSIDenoisePipeline:
         resampled : ndarray, shape (M, C) - resampled amplitudes
         new_ts    : ndarray, shape (M,)   - uniform timestamps
         """
-        # 1. Amplitude Conversion
-        amplitudes = np.abs(raw_data)
+        # Guard: empty or single-sample arrays cannot be meaningfully processed
+        if amplitudes.shape[0] < 2:
+            return amplitudes, timestamps
 
-        # 1.5 Packet-wise AGC Normalization
-        amplitudes = amplitudes / (np.mean(amplitudes, axis=1, keepdims=True) + 1e-8)
+        # 1. Packet-wise AGC Normalization (temporal rolling mean)
+        amplitudes = self._agc_normalize(amplitudes)
 
-        # 2. MTI Clutter Removal
-        clutter_free = self.remove_clutter(amplitudes)
+        # 2. Interpolation to 100 Hz (uniform sampling MUST precede IIR filter)
+        resampled, new_ts = self._interpolate(amplitudes, timestamps)
 
-        # 3. Interpolation to 100 Hz
-        resampled, new_ts = self._interpolate(clutter_free, timestamps)
+        # 3. MTI Clutter Removal (now on uniformly-sampled data)
+        clutter_free = self.remove_clutter(resampled)
 
         # 4. Smoothing
-        smoothed = self._lowpass_filter(resampled)
+        smoothed = self._lowpass_filter(clutter_free)
 
         return smoothed, new_ts
 
@@ -268,7 +321,7 @@ class CSIDenoisePipeline:
 
     def fit_transform(self, amplitudes: np.ndarray,
                       timestamps: np.ndarray) -> dict:
-        """Run the full 5-stage pipeline on a SINGLE contiguous recording.
+        """Run the full pipeline on a SINGLE contiguous recording.
 
         For processing multiple files, use preprocess() per file, then
         fit_reduce() on the combined result.
@@ -298,7 +351,7 @@ class CSIDenoisePipeline:
 
     def transform(self, amplitudes: np.ndarray,
                   timestamps: np.ndarray) -> dict:
-        """Run the pipeline using previously fitted PCA and Scaler.
+        """Run the pipeline using previously fitted PCA.
 
         Use this for processing new data (e.g., live inference) after the
         pipeline has been fitted on a training set.
@@ -329,7 +382,7 @@ class CSIDenoisePipeline:
     # Persistence
     # ------------------------------------------------------------------
     def save(self, path: str | Path) -> None:
-        """Save the fitted pipeline state (PCA + Scaler) to disk."""
+        """Save the fitted pipeline state (PCA + filter parameters) to disk."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         state = {
@@ -339,8 +392,7 @@ class CSIDenoisePipeline:
             'cutoff_hz': self.cutoff_hz,
             'butter_order': self.butter_order,
             'pca': self.pca,
-            'scaler': self.scaler,
-        }
+            }
         with open(path, 'wb') as f:
             pickle.dump(state, f)
         print(f"[DSP] Pipeline state saved to {path}")
@@ -358,6 +410,5 @@ class CSIDenoisePipeline:
             butter_order=state.get('butter_order', 4),
         )
         pipe.pca = state['pca']
-        pipe.scaler = state.get('scaler', None)
         pipe._fitted = pipe.pca is not None
         return pipe

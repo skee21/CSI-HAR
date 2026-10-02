@@ -184,7 +184,7 @@ def main():
     class_weights = compute_class_weights(y_train, num_classes)
     sample_weights = compute_sample_weights(y_train, num_classes)
 
-    print(f"\n  Class weights (loss): {class_weights.tolist()}")
+    print(f"\n  Dynamic class weights (sampler): {class_weights.tolist()}")
 
     # Convert to tensors
     X_train_t = torch.tensor(X_train, dtype=torch.float32)
@@ -224,9 +224,12 @@ def main():
     # ------------------------------------------------------------------
     # Loss + Optimizer
     # ------------------------------------------------------------------
-    # Use static [1.5, 1.0] Empty Bias to penalize False Positives
+    # Empty Bias: penalize errors on Empty (label 0) 1.2x more,
+    # forcing the model to default to Empty unless highly confident.
+    # This MUST match the weights in live_inference.py (GUI retrain,
+    # headless retrain, and ContinualLearningThread).
     criterion = nn.CrossEntropyLoss(
-        weight=torch.tensor([1.0, 1.0], dtype=torch.float32).to(device)
+        weight=torch.tensor([1.2, 1.0], dtype=torch.float32).to(device)
     )
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(

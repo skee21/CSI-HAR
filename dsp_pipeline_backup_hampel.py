@@ -323,6 +323,9 @@ class CSIDenoisePipeline:
         # 2. Amplitude Conversion
         amplitudes = np.abs(clutter_free_complex)
         
+        # 2.5. Packet-wise AGC Normalization (added for fair comparison)
+        amplitudes = amplitudes / (np.mean(amplitudes, axis=1, keepdims=True) + 1e-8)
+        
         # 3. Standard DSP
         cleaned = self._remove_outliers(amplitudes)
         resampled, new_ts = self._interpolate(cleaned, timestamps)
@@ -454,8 +457,8 @@ class CSIDenoisePipeline:
             cutoff_hz=state['cutoff_hz'],
             butter_order=state['butter_order'],
             n_components=state['n_components'],
-            hampel_window=state['hampel_window'],
-            hampel_sigma=state['hampel_sigma'],
+            hampel_window=state.get('hampel_window', 5),
+            hampel_sigma=state.get('hampel_sigma', 3.0),
             mti_alpha=state.get('mti_alpha', 0.80),
         )
         pipe.pca = state['pca']

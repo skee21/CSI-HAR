@@ -1,0 +1,268 @@
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260930_011854.log ---
+# Evaluation Report: session_20260930_011854.log
+
+**Session Type:** Synthetic Mock Test
+
+- **Total Inference Frames:** 40
+- **Debounced State Transitions:** 0
+
+## Metrics (Evaluated on Ground Truth)
+
+### Raw Predictions
+**Accuracy:** 50.00% (20/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.500 | 1.000 | 0.667 | 20 |
+| WALKING | 0.000 | 0.000 | 0.000 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 20 | 0 |
+
+### Debounced Predictions
+**Accuracy:** 50.00% (20/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.500 | 1.000 | 0.667 | 20 |
+| WALKING | 0.000 | 0.000 | 0.000 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 20 | 0 |
+
+### Energy Distributions by Ground Truth
+- **EMPTY:** Mean = 0.03648, Median = 0.03825, 95th Percentile = 0.04113 (Count: 20)
+- **WALKING:** Mean = 0.03596, Median = 0.03590, 95th Percentile = 0.03832 (Count: 20)
+
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260930_013453.log ---
+# Evaluation Report: session_20260930_013453.log
+
+**Session Type:** Synthetic Mock Test
+
+- **Total Inference Frames:** 40
+- **Debounced State Transitions:** 0
+
+## Metrics (Evaluated on Ground Truth)
+
+### Raw Predictions
+**Accuracy:** 50.00% (20/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.500 | 1.000 | 0.667 | 20 |
+| WALKING | 0.000 | 0.000 | 0.000 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 20 | 0 |
+
+### Debounced Predictions
+**Accuracy:** 50.00% (20/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.500 | 1.000 | 0.667 | 20 |
+| WALKING | 0.000 | 0.000 | 0.000 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 20 | 0 |
+
+### Energy Distributions by Ground Truth
+- **EMPTY:** Mean = 0.03318, Median = 0.03270, 95th Percentile = 0.03916 (Count: 20)
+- **WALKING:** Mean = 0.03386, Median = 0.03335, 95th Percentile = 0.03678 (Count: 20)
+
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260930_015316.log ---
+# Evaluation Report: session_20260930_015316.log
+
+**Session Type:** Synthetic Mock Test
+
+- **Total Inference Frames:** 40
+- **Debounced State Transitions:** 1
+
+## Metrics (Evaluated on Ground Truth)
+
+### Raw Predictions
+**Accuracy:** 80.00% (32/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.714 | 1.000 | 0.833 | 20 |
+| WALKING | 1.000 | 0.600 | 0.750 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 8 | 12 |
+
+### Debounced Predictions
+**Accuracy:** 72.50% (29/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.645 | 1.000 | 0.784 | 20 |
+| WALKING | 1.000 | 0.450 | 0.621 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 11 | 9 |
+
+### Energy Distributions by Ground Truth
+- **EMPTY:** Mean = 0.03803, Median = 0.03860, 95th Percentile = 0.04125 (Count: 20)
+- **WALKING:** Mean = 0.35029, Median = 0.34300, 95th Percentile = 0.54078 (Count: 20)
+
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260930_021058.log ---
+# Evaluation Report: session_20260930_021058.log
+
+**Session Type:** Synthetic Mock Test
+
+- **Total Inference Frames:** 40
+- **Debounced State Transitions:** 1
+
+## Metrics (Evaluated on Ground Truth)
+
+### Raw Predictions
+**Accuracy:** 95.00% (38/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.909 | 1.000 | 0.952 | 20 |
+| WALKING | 1.000 | 0.900 | 0.947 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 2 | 18 |
+
+### Debounced Predictions
+**Accuracy:** 90.00% (36/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.833 | 1.000 | 0.909 | 20 |
+| WALKING | 1.000 | 0.800 | 0.889 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 4 | 16 |
+
+### Energy Distributions by Ground Truth
+- **EMPTY:** Mean = 0.03973, Median = 0.03990, 95th Percentile = 0.04493 (Count: 20)
+- **WALKING:** Mean = 0.33724, Median = 0.34640, 95th Percentile = 0.48562 (Count: 20)
+
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260930_022000.log ---
+# Evaluation Report: session_20260930_022000.log
+
+**Session Type:** Unlabeled Live Inference
+
+- **Total Inference Frames:** 0
+- **Debounced State Transitions:** 0
+
+## Live Distribution
+
+*Note: No explicit ground-truth labels found. The following represents the distribution of model predictions, NOT accuracy.*
+
+**Debounced Prediction Distribution:**
+
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260930_022041.log ---
+# Evaluation Report: session_20260930_022041.log
+
+**Session Type:** Synthetic Mock Test
+
+- **Total Inference Frames:** 40
+- **Debounced State Transitions:** 1
+
+## Metrics (Evaluated on Ground Truth)
+
+### Raw Predictions
+**Accuracy:** 90.00% (36/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.833 | 1.000 | 0.909 | 20 |
+| WALKING | 1.000 | 0.800 | 0.889 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 4 | 16 |
+
+### Debounced Predictions
+**Accuracy:** 90.00% (36/40)
+
+| Class | Precision | Recall | F1 Score | Support |
+|-------|-----------|--------|----------|---------|
+| EMPTY | 0.833 | 1.000 | 0.909 | 20 |
+| WALKING | 1.000 | 0.800 | 0.889 | 20 |
+
+**Confusion Matrix:**
+| True \ Pred | EMPTY | WALKING |
+|-------------|-------|---------|
+| **EMPTY** | 20 | 0 |
+| **WALKING** | 4 | 16 |
+
+### Energy Distributions by Ground Truth
+- **EMPTY:** Mean = 0.03606, Median = 0.03580, 95th Percentile = 0.04023 (Count: 20)
+- **WALKING:** Mean = 0.32139, Median = 0.32180, 95th Percentile = 0.46122 (Count: 20)
+
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260913_045247.log ---
+# Evaluation Report: session_20260913_045247.log
+
+**Session Type:** Unlabeled Live Inference
+
+- **Total Inference Frames:** 485
+- **Debounced State Transitions:** 5
+
+## Live Distribution
+
+*Note: No explicit ground-truth labels found. The following represents the distribution of model predictions, NOT accuracy.*
+
+**Debounced Prediction Distribution:**
+- EMPTY: 190 (39.2%)
+- WALKING: 295 (60.8%)
+
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260913_100623.log ---
+# Evaluation Report: session_20260913_100623.log
+
+**Session Type:** Unlabeled Live Inference
+
+- **Total Inference Frames:** 0
+- **Debounced State Transitions:** 0
+
+## Live Distribution
+
+*Note: No explicit ground-truth labels found. The following represents the distribution of model predictions, NOT accuracy.*
+
+**Debounced Prediction Distribution:**
+
+--- Analyzing /home/skee/esp/csi_processing/logs/test/session_20260913_100653.log ---
+# Evaluation Report: session_20260913_100653.log
+
+**Session Type:** Unlabeled Live Inference
+
+- **Total Inference Frames:** 0
+- **Debounced State Transitions:** 0
+
+## Live Distribution
+
+*Note: No explicit ground-truth labels found. The following represents the distribution of model predictions, NOT accuracy.*
+
+**Debounced Prediction Distribution:**
+
