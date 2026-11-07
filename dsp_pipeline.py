@@ -179,15 +179,20 @@ class CSIDenoisePipeline:
         a = np.array([1.0, -self.mti_alpha])
 
         # Compute steady-state initial conditions to eliminate startup transient.
-        # lfilter_zi returns a (max(len(a),len(b))-1,) vector.
-        # We scale it by the first sample value for each subcarrier.
+        # Scale zi by the median of the first 5 samples to resist noise spikes.
         zi_base = lfilter_zi(b, a)  # shape: (1,)
-        # Broadcast to (1, C) for column-wise filtering
-        zi = zi_base[:, np.newaxis] * amplitudes[0:1, :]  # shape: (1, C)
+        init_ref = np.median(amplitudes[:min(5, amplitudes.shape[0]), :], axis=0, keepdims=True)
+        zi = zi_base[:, np.newaxis] * init_ref  # shape: (1, C)
         clutter_free, _ = lfilter(b, a, amplitudes, axis=0, zi=zi)
         clutter_free = clutter_free.astype(np.float32)
 
-        return clutter_free
+        # Soft-clamp extreme multipath bursts (>3.5x MAD) while keeping normal waves linear
+        med = np.median(clutter_free, axis=0, keepdims=True)
+        mad = np.median(np.abs(clutter_free - med), axis=0, keepdims=True) + 1e-5
+        scale = 3.5 * 1.4826 * mad
+        clutter_free = med + scale * np.tanh((clutter_free - med) / scale)
+
+        return clutter_free.astype(np.float32)
 
     # ------------------------------------------------------------------
     # Stage 4: PCA dimensionality reduction
@@ -245,8 +250,9 @@ class CSIDenoisePipeline:
                 rolling_mean[i] = (cumsum[i] - cumsum[start - 1]) / count
 
         # Normalize: divide each packet by its temporal rolling mean
-        # This preserves inter-subcarrier ratios while removing slow drift
-        normalized = amplitudes / (rolling_mean + 1e-8)
+        # Floor rolling_mean at 1.0 and clip output to [0.5, 1.5] to prevent near-zero blowups
+        normalized = amplitudes / np.maximum(rolling_mean, 1.0)
+        normalized = np.clip(normalized, 0.5, 1.5)
         return normalized.astype(np.float32)
 
     def preprocess(self, amplitudes: np.ndarray,

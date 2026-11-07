@@ -1,0 +1,15 @@
+-- Arch
+sudo usermod -aG uucp $USER 
+
+sudo pacman -S --needed qt5-base python 
+
+-- Debian
+sudo usermod -aG dialout $USER
+
+sudo apt update
+sudo apt install -y python3 python3-venv python3-pip qtbase5-dev libxcb-xinerama0
+sudo apt remove -y brltty
+
+-- Firmware
+esptool.py -p /dev/ttyUSB0 -b 460800 write_flash 0x0 firmware_espnow/bins/tx_espnow_merged.bin
+esptool.py -p /dev/ttyUSB1 -b 460800 write_flash 0x0 firmware_espnow/bins/rx_espnow_merged.bin

@@ -113,16 +113,17 @@ def resize_and_normalize(rp: np.ndarray, output_size: int) -> np.ndarray:
             output_size, block, output_size, block
         ).mean(axis=(1, 3)).astype(np.float32)
 
-    # Min-max normalization to [0, 1]
-    rp_min = resized.min()
-    rp_max = resized.max()
+    # Robust percentile normalization to [0, 1] to prevent transient spikes
+    # from crushing the walking checkerboard texture
+    rp_min = float(np.percentile(resized, 5))
+    rp_max = float(np.percentile(resized, 92))
     if rp_max - rp_min > 1e-8:
-        normalized = (resized - rp_min) / (rp_max - rp_min)
+        normalized = np.clip((resized - rp_min) / (rp_max - rp_min), 0.0, 1.0)
     else:
         # Degenerate case: constant signal
         normalized = np.zeros_like(resized)
 
-    return normalized
+    return normalized.astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

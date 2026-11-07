@@ -699,3 +699,40 @@ Resolve the prediction flickering and 100% EMPTY predictions caused by DSP math 
 * Regenerated PCA and features via `process_dataset.py` and `generate_features.py`.
 * Automated mock test (`python live_inference.py --headless --mock --test --duration 30 --calib-duration 3`) achieved ~91% raw accuracy and clear separation of MTI energy (Empty mean: 0.15, Walking mean: 4.07).
 
+## Phase 18: DSP Hardening, Robust RP Percentiles, Interactive Ground-Truth UI, and Metrics Reporting (COMPLETED)
+
+### Goal
+Harden the signal processing against extreme line-of-sight bursts and near-zero subcarrier division, make RP image normalization resilient against transient spikes, introduce an interactive ground-truth toggle with a 150-packet boundary dropper to eliminate transition latency contamination, and automate full evaluation reporting on exit.
+
+### Implementation Details
+
+1. **DSP Pipeline Hardening (`dsp_pipeline.py`)**
+   * **AGC Floor & Clamping:** In `_agc_normalize()`, floored `rolling_mean` at `1.0` via `np.maximum(rolling_mean, 1.0)` and clipped normalized output to `[0.5, 1.5]` to prevent division blowups during deep multipath fades or on null/guard subcarriers.
+   * **MTI Initial Condition Resilience:** Initialized filter state `zi` using the per-subcarrier median of the first 5 samples (`np.median(amplitudes[:min(5, N), :], axis=0, keepdims=True)`).
+   * **Soft-Clamp Multipath Bursts:** Added a per-subcarrier `tanh` soft-clipper at $3.5 \times 1.4826 \times \text{MAD}$ around the median at the end of `remove_clutter()` to prevent extreme line-of-sight energy spikes from distorting downstream PCA projections while preserving continuous micro-Doppler textures.
+
+2. **Feature Engineering Normalization (`feature_engineering.py`)**
+   * **Percentile Normalization:** Replaced fragile `min()`/`max()` scaling in `resize_and_normalize()` with the 5th and 92nd percentiles clipped to `[0.0, 1.0]`. This prevents single 0.2s bursts from crushing the remaining walking checkerboard pattern into an artificially darkened recurrence plot.
+
+3. **Live Inference Pipeline & Concurrency (`live_inference.py`)**
+   * **Model Fine-Tuning & BatchNorm Freezing:** In `RetrainingThread`, froze `BatchNorm2d` running statistics in `.eval()` mode, introduced `weight_decay=1e-4`, adjusted loss weights to `[1.0, 1.0]`, and removed duplicate `finished_training.emit()` calls (consolidating signal emission strictly in the `finally:` block).
+   * **Calibration Window Trimming & Energy Pruning:** In `extract_features()`, added boundary trimming (3.0s start and 2.0s end when duration $\ge 15.0\text{s}$) to exclude user entry/exit transients. Implemented energy distribution pruning: discarded the top 20% highest-energy empty calibration windows (outer-room noise) and the bottom 20% lowest-energy walking windows (pauses). Set adaptive threshold calculation `self.energy_threshold = max(float(np.percentile(empty_energies, 15)) * 0.75, 0.0020)` and `self.empty_energy_ceiling = float(np.percentile(empty_energies, 90))`.
+   * **Interactive Ground-Truth UI & 150-Packet Dropper:** Added `EMPTY` and `WALKING` radio buttons (default `EMPTY`), active status label, and a "Save Metrics Report" button. When the user switches between classes, `on_gt_toggled()` purges the last 150 past packets from `time_buffer` and `amp_buffer`, sets `gt_packets_to_drop = 150` for incoming packets, and clears `prediction_buffer` and `cl_candidates`.
+   * **Gated Continual Learning & Telemetry:** Prevented continual learning pseudo-labeling when ground truth is set to `WALKING`. Logged both `'truth'` and `'ground_truth'` in telemetry JSON and console output.
+   * **Headless Mode Safety Guard:** Restricted `--headless` strictly to `--mock` automated testing, exiting with an explicit error code 1 if run without `--mock`, and removed real serial readers from headless execution.
+   * **Automated Exit Reporting:** Auto-triggered `generate_test_report()` upon GUI `closeEvent()` and headless termination.
+
+4. **Evaluation & Log Analytics (`analyze_logs.py`)**
+   * Normalized ground truth parsing across both `'truth'` and `'ground_truth'` keys.
+   * Added Balanced Accuracy calculation $\frac{1}{2}(\text{Recall}_{\text{EMPTY}} + \text{Recall}_{\text{WALKING}})$, False Alarm Rate (FAR) per minute of empty, full confusion matrices, and per-class MTI energy distributions (Min, Median, p95, Mean, Max).
+
+### Verification
+* Unit tested `dsp_pipeline.py` and `feature_engineering.py`.
+* Verified `--headless` safety guard exits with code 1 when `--mock` is omitted.
+* Ran automated end-to-end headless mock run (`live_inference.py --headless --mock --duration 35 --calib-duration 5`):
+  * Retrain loss decreased smoothly from 1.4188 to 0.0439 across 25 epochs.
+  * Raw Accuracy: **88.37%** (Balanced Accuracy: **88.35%**).
+  * Debounced Accuracy: **84.88%** (Balanced Accuracy: **84.85%**).
+  * Clean separation of MTI Doppler energy between simulated classes (EMPTY median: `0.00000`, WALKING median: `0.05740`).
+  * Report saved automatically to `results/test_20261028_191955/summary.md`.
+

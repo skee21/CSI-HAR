@@ -17,7 +17,8 @@ from torch.utils.data import TensorDataset, DataLoader, WeightedRandomSampler
 
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QLabel, QTextEdit, QPushButton,
-                             QSplitter, QProgressBar, QInputDialog)
+                             QSplitter, QProgressBar, QInputDialog,
+                             QRadioButton, QButtonGroup)
 from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt
 from PyQt5.QtGui import QFont, QColor, QPalette, QTextCursor
 
@@ -40,7 +41,8 @@ NUM_SUBCARRIERS = 64
 WINDOW_SECONDS = 2.0
 STRIDE_SECONDS = 0.25
 INFERENCE_INTERVAL_MS = 100
-DEBOUNCE_BUFFER_SIZE = 5
+DEBOUNCE_BUFFER_SIZE = 7
+GT_TRANSITION_DROP_PACKETS = 150
 
 LABEL_NAMES = ['EMPTY', 'WALKING']
 COLORS = {
@@ -49,7 +51,7 @@ COLORS = {
 }
 
 # Confidence threshold: Walking is only predicted if prob > this value
-WALKING_CONFIDENCE_THRESHOLD = 0.55
+WALKING_CONFIDENCE_THRESHOLD = 0.50
 
 # State Machine
 STATE_INIT_EMPTY = 0
@@ -58,11 +60,6 @@ STATE_INIT_WALK = 2
 STATE_RECORD_WALK = 3
 STATE_RETRAIN = 4
 STATE_INFERENCE = 5
-STATE_TEST_INIT_EMPTY = 6
-STATE_TEST_EMPTY = 7
-STATE_TEST_INIT_WALK = 8
-STATE_TEST_WALK = 9
-STATE_TEST_COMPLETE = 10
 
 STATE_NAMES = {
     STATE_INIT_EMPTY: 'INIT_EMPTY',
@@ -71,15 +68,7 @@ STATE_NAMES = {
     STATE_RECORD_WALK: 'RECORD_WALK',
     STATE_RETRAIN: 'RETRAIN',
     STATE_INFERENCE: 'INFERENCE',
-    STATE_TEST_INIT_EMPTY: 'TEST_INIT_EMPTY',
-    STATE_TEST_EMPTY: 'TEST_EMPTY',
-    STATE_TEST_INIT_WALK: 'TEST_INIT_WALK',
-    STATE_TEST_WALK: 'TEST_WALK',
-    STATE_TEST_COMPLETE: 'TEST_COMPLETE',
 }
-
-import threading
-test_active = threading.Event()
 
 
 def setup_logging(is_mock=False):
@@ -142,10 +131,11 @@ class MockSerialReaderThread(QThread):
     new_data = pyqtSignal(float, np.ndarray)
     log_message = pyqtSignal(str)
 
-    def __init__(self, state_getter, parent=None):
+    def __init__(self, state_getter, gt_getter=None, parent=None):
         super().__init__(parent)
         self.running = True
         self.state_getter = state_getter
+        self.gt_getter = gt_getter
         self.packet_count = 0
 
     def run(self):
@@ -155,7 +145,14 @@ class MockSerialReaderThread(QThread):
             now = time.time()
             elapsed = now - start_time
             current_st = self.state_getter()
-            is_walking = (current_st in [3, 9]) # STATE_RECORD_WALK or STATE_TEST_WALK
+            if current_st == STATE_RECORD_WALK:
+                is_walking = True
+            elif current_st == STATE_RECORD_EMPTY:
+                is_walking = False
+            elif current_st == STATE_INFERENCE and self.gt_getter is not None:
+                is_walking = (self.gt_getter() == 'walking')
+            else:
+                is_walking = False
             
             if is_walking:
                 noise = (np.random.randn(64) * 0.1) + 1j * (np.random.randn(64) * 0.1)
@@ -274,7 +271,6 @@ class RetrainingThread(QThread):
             if len(y_all) == 0:
                 self.progress.emit("No samples collected. Skipping retrain.")
                 self.model.eval()
-                self.finished_training.emit()
                 return
 
             # Weighted Random Sampler
@@ -296,14 +292,15 @@ class RetrainingThread(QThread):
             # Fine-tune the pre-trained model (do NOT reset the classifier)
             device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
             self.model.to(device)
+            # Freeze BatchNorm running statistics during fine-tuning
             self.model.train()
+            for m in self.model.modules():
+                if isinstance(m, nn.BatchNorm2d):
+                    m.eval()
             
-            # Use a smaller learning rate to prevent catastrophic forgetting
-            optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-4)
-            # Empty bias: penalize errors on Empty (label 0) 2.5x more,
-            # forcing the model to default to Empty unless highly confident
+            optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-4, weight_decay=1e-4)
             criterion = nn.CrossEntropyLoss(
-                weight=torch.tensor([1.2, 1.0]).to(device)
+                weight=torch.tensor([1.0, 1.0]).to(device)
             )
             
             epochs = 25
@@ -324,8 +321,6 @@ class RetrainingThread(QThread):
                     
             self.model.eval()
             self.progress.emit("Transfer Learning Complete!")
-            self.finished_training.emit()
-            
         except Exception as e:
             self.progress.emit(f"RETRAINING ERROR: {e}")
             import traceback
@@ -524,11 +519,8 @@ class ContinualLearningThread(threading.Thread):
         )
 
 class Dashboard(QMainWindow):
-    def __init__(self, calib_duration=120, is_test_mode=False):
+    def __init__(self, calib_duration=120):
         super().__init__()
-        self.is_test_mode = is_test_mode
-        self.test_duration_empty = 0
-        self.test_duration_walk = 0
         self.setWindowTitle("CSI Activity Recognition - Live Inference")
         self.resize(1400, 900)
         
@@ -542,6 +534,12 @@ class Dashboard(QMainWindow):
         self._cli_calib_duration = max(1, int(calib_duration))
         self.calib_duration = self._cli_calib_duration
         self.energy_threshold = 0.0120  # fallback threshold
+        self.empty_energy_ceiling = 0.0060
+
+        # Ground Truth & Transition Dropper
+        self.ground_truth_label = 'empty'
+        self.gt_packets_to_drop = 0
+        self.last_debounced_pred = 0
 
         # State Machine Buffers
         self.time_buffer = deque(maxlen=300)
@@ -580,14 +578,13 @@ class Dashboard(QMainWindow):
             self.log_terminal.append(msg)
         self.log_buffer = None
         
-        import sys
-        args = parser.parse_args() if 'parser' in locals() else None # Hacky way to get args, but better is to pass args to App. Actually, let's just parse args globally or use sys.argv.
         is_mock = '--mock' in sys.argv
         self.is_mock = is_mock
         if is_mock:
-            # Try to get calib_duration from argv
-            calib_dur = 120
-            self.serial_thread = MockSerialReaderThread(state_getter=lambda: self.state)
+            self.serial_thread = MockSerialReaderThread(
+                state_getter=lambda: self.state,
+                gt_getter=lambda: self.ground_truth_label
+            )
         else:
             self.serial_thread = SerialReaderThread(SERIAL_PORT_RX, SERIAL_PORT_TX, BAUD_RATE)
         self.serial_thread.new_data.connect(self.on_new_data)
@@ -618,13 +615,6 @@ class Dashboard(QMainWindow):
         else:
             self.calib_duration = self._cli_calib_duration
         self.append_log(f"Calibration duration set to {self.calib_duration}s")
-        
-        if self.is_test_mode:
-            t_empty, ok1 = QInputDialog.getInt(self, "Test Setup", "Enter Test Duration for EMPTY (seconds):", value=60, min=1, max=3600)
-            self.test_duration_empty = t_empty if ok1 else 60
-            t_walk, ok2 = QInputDialog.getInt(self, "Test Setup", "Enter Test Duration for WALKING (seconds):", value=60, min=1, max=3600)
-            self.test_duration_walk = t_walk if ok2 else 60
-            self.append_log(f"Test durations set: Empty={self.test_duration_empty}s, Walk={self.test_duration_walk}s")
 
         # Now start hardware and state machine
         self.state_start_time = time.time()
@@ -741,6 +731,52 @@ class Dashboard(QMainWindow):
         
         main_layout.addLayout(plots_layout)
         
+        # Ground Truth Controls Bar & Report Generator
+        gt_bar = QHBoxLayout()
+        gt_bar.setContentsMargins(5, 5, 5, 5)
+        
+        gt_title = QLabel("Ground Truth:")
+        gt_title.setFont(QFont("Arial", 11, QFont.Bold))
+        gt_title.setStyleSheet("color: #E0E0E0;")
+        gt_bar.addWidget(gt_title)
+        
+        self.gt_group = QButtonGroup(self)
+        self.rb_empty = QRadioButton("EMPTY")
+        self.rb_walking = QRadioButton("WALKING")
+        self.rb_empty.setChecked(True)
+        self.rb_empty.setStyleSheet(
+            "QRadioButton { color: #4CAF50; font-size: 12px; font-weight: bold; margin-left: 10px; }"
+        )
+        self.rb_walking.setStyleSheet(
+            "QRadioButton { color: #FF9800; font-size: 12px; font-weight: bold; margin-left: 10px; }"
+        )
+        self.gt_group.addButton(self.rb_empty)
+        self.gt_group.addButton(self.rb_walking)
+        self.gt_group.buttonClicked.connect(self.on_gt_toggled)
+        
+        gt_bar.addWidget(self.rb_empty)
+        gt_bar.addWidget(self.rb_walking)
+        
+        self.gt_status_label = QLabel("Active Ground Truth: EMPTY")
+        self.gt_status_label.setFont(QFont("Arial", 10))
+        self.gt_status_label.setStyleSheet("color: #888888; margin-left: 15px;")
+        gt_bar.addWidget(self.gt_status_label)
+        
+        gt_bar.addStretch()
+        
+        self.report_btn = QPushButton("Save Metrics Report")
+        self.report_btn.setStyleSheet(
+            "QPushButton { background-color: #2E7D32; color: white; "
+            "border: none; border-radius: 4px; padding: 6px 14px; "
+            "font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #388E3C; }"
+            "QPushButton:pressed { background-color: #1B5E20; }"
+        )
+        self.report_btn.clicked.connect(self.generate_test_report)
+        gt_bar.addWidget(self.report_btn)
+        
+        main_layout.addLayout(gt_bar)
+        
         bottom_layout = QHBoxLayout()
         
         self.fig_bar = Figure(figsize=(5, 2), facecolor='#121212')
@@ -800,7 +836,37 @@ class Dashboard(QMainWindow):
         self.copy_btn.setText("Copied!")
         QTimer.singleShot(1500, lambda: self.copy_btn.setText("Copy Logs"))
 
+    def on_gt_toggled(self, button):
+        new_label = 'empty' if button == self.rb_empty else 'walking'
+        if new_label != self.ground_truth_label:
+            old_label = self.ground_truth_label
+            self.ground_truth_label = new_label
+            self.gt_status_label.setText(f"Active Ground Truth: {new_label.upper()}")
+            
+            # Drop last 150 packets from past buffer
+            drop_past = min(GT_TRANSITION_DROP_PACKETS, len(self.time_buffer))
+            for _ in range(drop_past):
+                if len(self.time_buffer) > 0:
+                    self.time_buffer.pop()
+                if len(self.amp_buffer) > 0:
+                    self.amp_buffer.pop()
+                    
+            # Set counter to drop next 150 incoming packets
+            self.gt_packets_to_drop = GT_TRANSITION_DROP_PACKETS
+            
+            # Flush prediction buffer and CL pending candidates
+            self.prediction_buffer.clear()
+            self.cl_candidates.clear()
+            
+            msg = f"GROUND TRUTH TOGGLED: {old_label.upper()} -> {new_label.upper()}. Dropped {drop_past} past pkts, dropping next {GT_TRANSITION_DROP_PACKETS} pkts."
+            self.append_log(msg)
+            self.logger.info(msg)
+
     def on_new_data(self, timestamp, amps):
+        if self.gt_packets_to_drop > 0:
+            self.gt_packets_to_drop -= 1
+            return
+
         self.time_buffer.append(timestamp)
         self.amp_buffer.append(amps)
         self.packet_count += 1
@@ -809,19 +875,28 @@ class Dashboard(QMainWindow):
             self.calib_times.append(timestamp)
             self.calib_amps.append(amps)
 
-    def extract_features(self, times, amps, collect_energies=False):
-        """Processes calibration data into (N, 1, 64, 64) RP tensor.
+    def extract_features(self, times, amps, collect_energies=False, phase_label='EMPTY'):
+        """Processes calibration data into (N, 1, 64, 64) RP tensor with boundary trimming and energy pruning.
         
         If collect_energies=True, also returns per-window mti_energy values.
         """
         times = np.array(times)
         amps = np.array(amps)
-        images = []
         energies = []
         
         if len(times) < 10:
-            return (np.array(images), energies) if collect_energies else np.array(images)
+            return (np.empty((0, 1, 64, 64), dtype=np.float32), energies) if collect_energies else np.empty((0, 1, 64, 64), dtype=np.float32)
             
+        # Trim boundary transition seconds (user entering/leaving) if recording >= 15.0s
+        duration = times[-1] - times[0]
+        if duration >= 15.0:
+            t_start = times[0] + 3.0
+            t_end = times[-1] - 2.0
+            valid_idx = np.where((times >= t_start) & (times <= t_end))[0]
+            if len(valid_idx) >= 10:
+                times = times[valid_idx]
+                amps = amps[valid_idx]
+
         # Preprocess the ENTIRE calibration phase at once to avoid IIR transients
         rel_times = times - times[0]
         filtered_amps, new_ts = self.dsp_pipeline.preprocess(amps, rel_times)
@@ -833,20 +908,42 @@ class Dashboard(QMainWindow):
         stride_samples = int(STRIDE_SECONDS * self.dsp_pipeline.target_fs)
         
         n_samples = pca_features_all.shape[0]
+        raw_images = []
+        raw_energies = []
         idx = 0
         while idx + target_samples <= n_samples:
             pca_window = pca_features_all[idx:idx + target_samples]
-            
-            if collect_energies:
-                energies.append(float(np.mean(np.var(pca_window, axis=0))))
-                
+            e = float(np.mean(np.var(pca_window, axis=0)))
             rp, _ = self.rp_transformer.transform(pca_window)
             if rp.shape[0] > 0:
-                images.append(rp[0])
-                
+                raw_images.append(rp[0])
+                raw_energies.append(e)
             idx += stride_samples
-            
-        return (np.array(images), energies) if collect_energies else np.array(images)
+
+        if len(raw_images) == 0:
+            return (np.empty((0, 1, 64, 64), dtype=np.float32), energies) if collect_energies else np.empty((0, 1, 64, 64), dtype=np.float32)
+
+        raw_images = np.array(raw_images)
+        raw_energies = np.array(raw_energies)
+
+        # Prune top 20% empty noise spikes (outer-room noise) and bottom 20% walk pauses
+        if phase_label.upper() == 'EMPTY' and len(raw_energies) >= 5:
+            p80 = np.percentile(raw_energies, 80)
+            keep = raw_energies <= p80
+        elif phase_label.upper() == 'WALK' and len(raw_energies) >= 5:
+            p20 = np.percentile(raw_energies, 20)
+            keep = raw_energies >= p20
+        else:
+            keep = np.ones(len(raw_energies), dtype=bool)
+
+        pruned_images = raw_images[keep]
+        pruned_energies = raw_energies[keep].tolist()
+
+        if len(pruned_images) == 0:
+            pruned_images = raw_images
+            pruned_energies = raw_energies.tolist()
+
+        return (pruned_images, pruned_energies) if collect_energies else pruned_images
 
     def update_alert(self, text, bg_color="#212121", text_color="#757575"):
         self.alert_label.setText(text)
@@ -878,12 +975,17 @@ class Dashboard(QMainWindow):
                     self.state = STATE_INIT_EMPTY
                     self.state_start_time = now
                     return
-                self.empty_images = self.extract_features(
-                    self.calib_times, self.calib_amps, collect_energies=False
+                self.empty_images, empty_energies = self.extract_features(
+                    self.calib_times, self.calib_amps, collect_energies=True, phase_label='EMPTY'
                 )
-                self.energy_threshold = 0.0020  # Reverted to hardcoded threshold as requested
+                if len(empty_energies) > 0:
+                    self.energy_threshold = max(float(np.percentile(empty_energies, 15)) * 0.75, 0.0020)
+                    self.empty_energy_ceiling = float(np.percentile(empty_energies, 90))
+                else:
+                    self.energy_threshold = 0.0020
+                    self.empty_energy_ceiling = 0.0060
                 
-                self.append_log(f"Extracted {len(self.empty_images)} Empty images.")
+                self.append_log(f"Extracted {len(self.empty_images)} Empty images. Energy threshold={self.energy_threshold:.6f}, ceiling={self.empty_energy_ceiling:.6f}")
                 self.append_log(f"STATE TRANSITION: RECORD_EMPTY -> INIT_WALK", logging.DEBUG)
                 self.state = STATE_INIT_WALK
                 self.state_start_time = now
@@ -908,8 +1010,8 @@ class Dashboard(QMainWindow):
                     self.state_start_time = now
                     return
                     
-                self.walk_images = self.extract_features(
-                    self.calib_times, self.calib_amps, collect_energies=False
+                self.walk_images, walk_energies = self.extract_features(
+                    self.calib_times, self.calib_amps, collect_energies=True, phase_label='WALK'
                 )
                 self.append_log(f"Extracted {len(self.walk_images)} Walking images.")
                 self.append_log(f"STATE TRANSITION: RECORD_WALK -> RETRAIN", logging.DEBUG)
@@ -929,46 +1031,6 @@ class Dashboard(QMainWindow):
             # UI updated via signals
             pass
             
-        elif self.state == STATE_TEST_INIT_EMPTY:
-            test_active.set()
-            left = 5 - int(elapsed)
-            self.update_alert(f"TEST: PLEASE LEAVE THE ROOM. STARTING IN {left}s...")
-            if elapsed >= 5:
-                self.prediction_buffer.clear()
-                self.state = STATE_TEST_EMPTY
-                self.state_start_time = now
-                
-        elif self.state == STATE_TEST_EMPTY:
-            left = self.test_duration_empty - int(elapsed)
-            self.update_alert(f"TESTING EMPTY... {left}s left", text_color="#2196F3")
-            if elapsed >= self.test_duration_empty:
-                self.state = STATE_TEST_INIT_WALK
-                self.state_start_time = now
-            self.run_inference()
-            
-        elif self.state == STATE_TEST_INIT_WALK:
-            left = 5 - int(elapsed)
-            self.update_alert(f"TEST: PLEASE WALK. STARTING IN {left}s...")
-            if elapsed >= 5:
-                self.prediction_buffer.clear()
-                self.state = STATE_TEST_WALK
-                self.state_start_time = now
-            
-        elif self.state == STATE_TEST_WALK:
-            left = self.test_duration_walk - int(elapsed)
-            self.update_alert(f"TESTING WALKING... {left}s left", text_color="#FF9800")
-            if elapsed >= self.test_duration_walk:
-                test_active.clear()
-                self.state = STATE_TEST_COMPLETE
-                self.state_start_time = now
-            self.run_inference()
-            
-        elif self.state == STATE_TEST_COMPLETE:
-            if getattr(self, '_report_generated', False) is False:
-                self.update_alert("CONTROLLED TEST COMPLETE. SAVING METRICS...", text_color="#4CAF50")
-                self.generate_test_report()
-                self._report_generated = True
-            
         elif self.state == STATE_INFERENCE:
             self.run_inference()
 
@@ -977,14 +1039,9 @@ class Dashboard(QMainWindow):
         self.append_log(msg)
         
     def on_retrain_finished(self):
-        if self.is_test_mode:
-            self.state = STATE_TEST_INIT_EMPTY
-            self.state_start_time = time.time()
-            self.append_log("Test Mode: Initializing EMPTY test...")
-        else:
-            self.state = STATE_INFERENCE
-            self.state_start_time = time.time()
-            self.append_log("Inference Mode Started.")
+        self.state = STATE_INFERENCE
+        self.state_start_time = time.time()
+        self.append_log("Inference Mode Started.")
 
         # Populate replay buffers for Continual Learning
         self.replay_empty = self.empty_images.copy() if self.empty_images is not None else np.empty((0, 1, 64, 64))
@@ -1032,6 +1089,10 @@ class Dashboard(QMainWindow):
         self.canvas_bar.draw()
 
     def run_inference(self):
+        if self.gt_packets_to_drop > 0:
+            self.update_alert(f"PURGING TRANSITION PACKETS ({self.gt_packets_to_drop} left)...", text_color="#757575")
+            return
+
         if len(self.time_buffer) < 2:
             return
             
@@ -1039,6 +1100,7 @@ class Dashboard(QMainWindow):
         duration = times[-1] - times[0]
         
         if duration < WINDOW_SECONDS:
+            self.update_alert("COLLECTING CLEAN 2.0s WINDOW...", text_color="#757575")
             return
             
         # Extract up to 4 seconds of data to allow MTI filter to settle
@@ -1106,7 +1168,7 @@ class Dashboard(QMainWindow):
                 display_probs = np.array([1.0, 0.0])
             else:
                 display_probs = probs
-                # Confidence thresholding: only predict Walking if prob > 0.55
+                # Confidence thresholding: only predict Walking if prob > 0.50
                 if probs[1] > WALKING_CONFIDENCE_THRESHOLD:
                     pred_idx = 1
                 else:
@@ -1121,21 +1183,14 @@ class Dashboard(QMainWindow):
         votes = np.bincount(list(self.prediction_buffer), minlength=2)
         debounced_pred = int(np.argmax(votes))
 
-        gt_label = None
-        test_phase = None
-        if getattr(self, 'state', STATE_INFERENCE) in [STATE_TEST_INIT_EMPTY, STATE_TEST_EMPTY, STATE_TEST_INIT_WALK, STATE_TEST_WALK]:
-            test_phase = STATE_NAMES.get(self.state)
-            if self.state == STATE_TEST_EMPTY:
-                gt_label = "EMPTY"
-            elif self.state == STATE_TEST_WALK:
-                gt_label = "WALKING"
-
         # Temporal CL Gate
         if self.cl_cooldown > 0:
             self.cl_cooldown -= 1
         else:
             reason = None
-            if pred_idx != 0:
+            if self.ground_truth_label != 'empty':
+                reason = "ground_truth_not_empty"
+            elif pred_idx != 0:
                 reason = "walking_prediction"
             elif debounced_pred != 0:
                 reason = "debounced_walking"
@@ -1174,9 +1229,9 @@ class Dashboard(QMainWindow):
             'energy_threshold': round(self.energy_threshold, 6),
             'cl_buffer_size': len(self.continual_learning_queue),
             'pkts': self.packet_count,
-            'ground_truth': gt_label,
-            'test_phase': test_phase,
-            'session_type': "synthetic_mock" if getattr(self, 'is_mock', False) else ("controlled_hardware_test" if getattr(self, 'is_test_mode', False) else "unlabeled_live"),
+            'truth': self.ground_truth_label,
+            'ground_truth': self.ground_truth_label.upper(),
+            'session_type': "synthetic_mock" if getattr(self, 'is_mock', False) else "unlabeled_live",
             'cl_candidate_run_length': len(self.cl_candidates),
             'cl_rejection_reason': reason if (self.cl_cooldown == 0 and not is_stable_empty) else None,
             'cl_cooldown': self.cl_cooldown,
@@ -1186,6 +1241,7 @@ class Dashboard(QMainWindow):
         if self.inference_count <= 3 or self.inference_count % 50 == 0:
             self.append_log(
                 f"[INFER] #{self.inference_count} | "
+                f"Truth={self.ground_truth_label.upper()} | "
                 f"raw={LABEL_NAMES[pred_idx]} | "
                 f"debounced={LABEL_NAMES[debounced_pred]} | "
                 f"probs=[{probs[0]:.2f}, {probs[1]:.2f}] | "
@@ -1216,6 +1272,13 @@ class Dashboard(QMainWindow):
             self.cl_thread.stop()
             self.cl_thread.join(timeout=5)
         self.serial_thread.stop()
+        
+        if self.inference_count > 0:
+            try:
+                self.generate_test_report()
+            except Exception as e:
+                self.logger.error(f"Error auto-generating test report on exit: {e}")
+                
         uptime = time.time() - self.session_start_time
         summary = {
             'total_packets': self.packet_count,
@@ -1234,29 +1297,18 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='CSI-HAR Live Inference')
     parser.add_argument('--mock', action='store_true', help='Use mock serial data generator')
     parser.add_argument('--headless', action='store_true',
-                        help='Run in terminal-only mode (no PyQt5 GUI)')
+                        help='Run in terminal-only mode (strictly for automated --mock testing)')
     parser.add_argument('--duration', type=int, default=0,
                         help='Headless: stop after N seconds of inference (0=unlimited)')
     parser.add_argument('--calib-duration', type=int, default=120,
                         help='Calibration recording duration in seconds (default: 120)')
-    parser.add_argument('--test', action='store_true',
-                        help='Enable controlled hardware validation mode')
     cli_args = parser.parse_args()
     calib_dur = max(1, cli_args.calib_duration)
     
-    # Global flag for test mode
-    is_test_mode = cli_args.test
-    test_dur_empty = 0
-    test_dur_walk = 0
-    
-    if is_test_mode and cli_args.headless:
-        try:
-            test_dur_empty = int(input("Enter Test Duration for EMPTY (seconds): "))
-            test_dur_walk = int(input("Enter Test Duration for WALKING (seconds): "))
-        except ValueError:
-            print("Invalid input. Defaulting to 60s.")
-            test_dur_empty = 60
-            test_dur_walk = 60
+    if cli_args.headless and not cli_args.mock:
+        print("ERROR: --headless is strictly restricted to --mock testing.")
+        print("For live hardware, please run in GUI mode (omit --headless).")
+        sys.exit(1)
 
     if cli_args.headless:
         # ── Headless Mode ──────────────────────────────────────────────
@@ -1295,6 +1347,8 @@ if __name__ == '__main__':
         running = [True]
         packet_count = [0]
         current_state = [STATE_INIT_EMPTY]
+        mock_gt_label = ['empty']
+        mock_gt_drop = [0]
 
         # Continual Learning infrastructure (headless)
         model_lock = threading.Lock()
@@ -1304,68 +1358,24 @@ if __name__ == '__main__':
         cl_cooldown = [0]
         cl_thread_ref = [None]
 
-        def serial_reader():
-            """Background thread: read serial CSI data."""
-            try:
-                ser = serial.Serial(SERIAL_PORT_RX, BAUD_RATE, timeout=1.0)
-                ser.dtr = False
-                ser.rts = False
-                logger.info(f'[SERIAL] Opened RX {SERIAL_PORT_RX}')
-                time.sleep(2.0)
-                ser.reset_input_buffer()
-
-                # Reset TX
-                try:
-                    logger.info(f'[SERIAL] Resetting TX on {SERIAL_PORT_TX}...')
-                    tx = serial.Serial(SERIAL_PORT_TX, BAUD_RATE, timeout=0)
-                    tx.dtr = False
-                    tx.rts = False
-                    time.sleep(1.5)
-                    tx.close()
-                    logger.info('[SERIAL] TX reset done.')
-                    time.sleep(1.0)
-                except serial.SerialException as e:
-                    logger.warning(f'[SERIAL] TX warning: {e}')
-
-                ser.reset_input_buffer()
-                logger.info('[SERIAL] Listening for CSI data...')
-
-                while running[0]:
-                    line = ser.readline().decode('utf-8', errors='ignore').strip()
-                    if line.startswith('CSI_DATA'):
-                        amps = parse_csi(line)
-                        if amps is not None:
-                            if len(amps) > NUM_SUBCARRIERS:
-                                amps = amps[:NUM_SUBCARRIERS]
-                            elif len(amps) < NUM_SUBCARRIERS:
-                                amps = np.pad(amps, (0, NUM_SUBCARRIERS - len(amps)))
-                            ts = time.time()
-                            with buffer_lock:
-                                time_buffer.append(ts)
-                                amp_buffer.append(amps)
-                            packet_count[0] += 1
-                            if recording[0]:
-                                calib_times.append(ts)
-                                calib_amps.append(amps)
-                            pc = packet_count[0]
-                            if pc <= 3 or pc % 100 == 0:
-                                logger.info(f'[SERIAL] CSI packet #{pc}: {len(amps)} subcarriers')
-            except Exception as e:
-                logger.error(f'[SERIAL] Fatal: {e}')
-            finally:
-                if 'ser' in dir() and ser.is_open:
-                    ser.close()
-
-        def extract_features(times_list, amps_list, collect_energies=False):
+        def extract_features(times_list, amps_list, collect_energies=False, phase_label='EMPTY'):
             """Identical to Dashboard.extract_features but standalone."""
             times_arr = np.array(times_list)
             amps_arr = np.array(amps_list)
-            images = []
             energies = []
             
             if len(times_arr) < 10:
-                return (np.array(images), energies) if collect_energies else np.array(images)
+                return (np.empty((0, 1, 64, 64), dtype=np.float32), energies) if collect_energies else np.empty((0, 1, 64, 64), dtype=np.float32)
                 
+            duration = times_arr[-1] - times_arr[0]
+            if duration >= 15.0:
+                t_start = times_arr[0] + 3.0
+                t_end = times_arr[-1] - 2.0
+                valid_idx = np.where((times_arr >= t_start) & (times_arr <= t_end))[0]
+                if len(valid_idx) >= 10:
+                    times_arr = times_arr[valid_idx]
+                    amps_arr = amps_arr[valid_idx]
+
             rel = times_arr - times_arr[0]
             filt, _ = dsp_pipeline.preprocess(amps_arr, rel)
             pca_feat_all = dsp_pipeline.pca.transform(filt)
@@ -1373,17 +1383,42 @@ if __name__ == '__main__':
             target = int(WINDOW_SECONDS * dsp_pipeline.target_fs)
             stride = int(STRIDE_SECONDS * dsp_pipeline.target_fs)
             
+            n_samples = pca_feat_all.shape[0]
+            raw_images = []
+            raw_energies = []
             idx = 0
-            while idx + target <= pca_feat_all.shape[0]:
+            while idx + target <= n_samples:
                 pca_feat = pca_feat_all[idx:idx+target]
-                if collect_energies:
-                    energies.append(float(np.mean(np.var(pca_feat, axis=0))))
+                e = float(np.mean(np.var(pca_feat, axis=0)))
                 rp, _ = rp_transformer.transform(pca_feat)
                 if rp.shape[0] > 0:
-                    images.append(rp[0])
+                    raw_images.append(rp[0])
+                    raw_energies.append(e)
                 idx += stride
-                
-            return (np.array(images), energies) if collect_energies else np.array(images)
+
+            if len(raw_images) == 0:
+                return (np.empty((0, 1, 64, 64), dtype=np.float32), energies) if collect_energies else np.empty((0, 1, 64, 64), dtype=np.float32)
+
+            raw_images = np.array(raw_images)
+            raw_energies = np.array(raw_energies)
+
+            if phase_label.upper() == 'EMPTY' and len(raw_energies) >= 5:
+                p80 = np.percentile(raw_energies, 80)
+                keep = raw_energies <= p80
+            elif phase_label.upper() == 'WALK' and len(raw_energies) >= 5:
+                p20 = np.percentile(raw_energies, 20)
+                keep = raw_energies >= p20
+            else:
+                keep = np.ones(len(raw_energies), dtype=bool)
+
+            pruned_images = raw_images[keep]
+            pruned_energies = raw_energies[keep].tolist()
+
+            if len(pruned_images) == 0:
+                pruned_images = raw_images
+                pruned_energies = raw_energies.tolist()
+
+            return (pruned_images, pruned_energies) if collect_energies else pruned_images
 
         def mock_serial_reader():
             start_time = time.time()
@@ -1391,15 +1426,26 @@ if __name__ == '__main__':
             while running[0]:
                 now = time.time()
                 elapsed = now - start_time
-                if current_state[0] in [STATE_RECORD_WALK, STATE_TEST_WALK]:
+                if current_state[0] == STATE_RECORD_WALK:
                     is_walking = True
-                elif current_state[0] in [STATE_RECORD_EMPTY, STATE_TEST_EMPTY]:
+                elif current_state[0] == STATE_RECORD_EMPTY:
                     is_walking = False
                 elif current_state[0] == STATE_INFERENCE:
-                    is_walking = int(elapsed) % 30 >= 15
+                    # Alternate simulated truth every 15s in inference mode
+                    phase_cycle = int(elapsed) % 30
+                    current_truth = 'walking' if phase_cycle >= 15 else 'empty'
+                    if current_truth != mock_gt_label[0]:
+                        mock_gt_label[0] = current_truth
+                        mock_gt_drop[0] = GT_TRANSITION_DROP_PACKETS
+                    is_walking = (mock_gt_label[0] == 'walking')
                 else:
                     is_walking = False
                 
+                if mock_gt_drop[0] > 0:
+                    mock_gt_drop[0] -= 1
+                    time.sleep(0.01)
+                    continue
+
                 if is_walking:
                     noise = (np.random.randn(64) * 0.1) + 1j * (np.random.randn(64) * 0.1)
                 else:
@@ -1423,11 +1469,8 @@ if __name__ == '__main__':
                 packet_count[0] += 1
                 time.sleep(0.01)
 
-        # Start serial thread
-        if cli_args.mock:
-            reader_thread = threading.Thread(target=mock_serial_reader, daemon=True)
-        else:
-            reader_thread = threading.Thread(target=serial_reader, daemon=True)
+        # Start mock serial thread
+        reader_thread = threading.Thread(target=mock_serial_reader, daemon=True)
         reader_thread.start()
 
         # Handle Ctrl+C
@@ -1441,10 +1484,11 @@ if __name__ == '__main__':
         prediction_buffer = deque(maxlen=DEBOUNCE_BUFFER_SIZE)
         inference_count = 0
         session_start = time.time()
-        energy_threshold = 0.0120  # fallback threshold
+        energy_threshold = 0.0020
+        empty_energy_ceiling = 0.0060
 
         print('\n' + '=' * 60)
-        print('  CSI-HAR HEADLESS INFERENCE')
+        print('  CSI-HAR HEADLESS INFERENCE (MOCK TESTING)')
         print(f'  Calibration duration: {calib_dur}s per phase')
         print('=' * 60)
 
@@ -1479,16 +1523,23 @@ if __name__ == '__main__':
                             current_state[0] = STATE_INIT_EMPTY
                             state_start = now
                             continue
-                        empty_images = extract_features(calib_times, calib_amps, collect_energies=False)
+                        empty_images, empty_energies = extract_features(
+                            calib_times, calib_amps, collect_energies=True, phase_label='EMPTY'
+                        )
                         if len(empty_images) == 0:
                             logger.warning('0 Empty images extracted! Retrying.')
                             print('  ERROR: 0 Empty images extracted. Restarting calibration.')
                             current_state[0] = STATE_INIT_EMPTY
                             state_start = now
                             continue
-                        energy_threshold = 0.0020  # Reverted to hardcoded threshold as requested
-                        logger.info(f'Extracted {len(empty_images)} Empty images.')
-                        print(f'  Extracted {len(empty_images)} Empty images.')
+                        if len(empty_energies) > 0:
+                            energy_threshold = max(float(np.percentile(empty_energies, 15)) * 0.75, 0.0020)
+                            empty_energy_ceiling = float(np.percentile(empty_energies, 90))
+                        else:
+                            energy_threshold = 0.0020
+                            empty_energy_ceiling = 0.0060
+                        logger.info(f'Extracted {len(empty_images)} Empty images. Energy threshold={energy_threshold:.6f}, ceiling={empty_energy_ceiling:.6f}')
+                        print(f'  Extracted {len(empty_images)} Empty images. Energy threshold={energy_threshold:.6f}')
                         current_state[0] = STATE_INIT_WALK
                         state_start = now
 
@@ -1518,7 +1569,9 @@ if __name__ == '__main__':
                             current_state[0] = STATE_INIT_EMPTY
                             state_start = now
                             continue
-                        walk_images = extract_features(calib_times, calib_amps, collect_energies=False)
+                        walk_images, walk_energies = extract_features(
+                            calib_times, calib_amps, collect_energies=True, phase_label='WALK'
+                        )
                         if len(walk_images) == 0:
                             logger.warning('0 Walking images extracted! Retrying.')
                             print('  ERROR: 0 Walking images extracted. Restarting calibration.')
@@ -1562,10 +1615,12 @@ if __name__ == '__main__':
 
                             model.to(device)
                             model.train()
-                            optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
-                            # Empty bias: penalize errors on Empty (label 0) slightly more
+                            for m in model.modules():
+                                if isinstance(m, nn.BatchNorm2d):
+                                    m.eval()
+                            optimizer = torch.optim.Adam(model.parameters(), lr=1e-4, weight_decay=1e-4)
                             criterion = nn.CrossEntropyLoss(
-                                weight=torch.tensor([1.2, 1.0]).to(device)
+                                weight=torch.tensor([1.0, 1.0]).to(device)
                             )
 
                             for epoch in range(25):
@@ -1580,8 +1635,9 @@ if __name__ == '__main__':
                                     epoch_loss += loss.item()
                                     n_batches += 1
                                 avg_loss = epoch_loss / max(n_batches, 1)
-                                print(f'    Epoch {epoch+1}/25  loss={avg_loss:.4f}')
-                                logger.info(f'Retrain epoch {epoch+1}/25 loss={avg_loss:.4f}')
+                                if (epoch + 1) % 5 == 0 or epoch == 24:
+                                    print(f'    Epoch {epoch+1}/25  loss={avg_loss:.4f}')
+                                    logger.info(f'Retrain epoch {epoch+1}/25 loss={avg_loss:.4f}')
 
                             model.eval()
                             logger.info('Transfer Learning Complete!')
@@ -1590,7 +1646,7 @@ if __name__ == '__main__':
                         logger.error(f'Retraining error: {e}')
                         print(f'  RETRAINING ERROR: {e}')
 
-                    # Start Continual Learning background thread FIRST (it handles its own pausing)
+                    # Start Continual Learning background thread
                     replay_empty = empty_images.copy() if 'empty_images' in locals() else np.empty((0, 1, 64, 64))
                     replay_walk = walk_images.copy() if 'walk_images' in locals() else np.empty((0, 1, 64, 64))
                     cl_thread_ref[0] = ContinualLearningThread(
@@ -1606,74 +1662,14 @@ if __name__ == '__main__':
                     cl_thread_ref[0].start()
                     logger.info('[CONTINUAL LEARNING] Background thread launched.')
 
-                    if is_test_mode:
-                        current_state[0] = STATE_TEST_INIT_EMPTY
-                        state_start = now
-                        logger.info('STATE -> TEST_INIT_EMPTY')
-                    else:
-                        current_state[0] = STATE_INFERENCE
-                        state_start = now
-                        logger.info('STATE -> INFERENCE')
-                        print('\n  LIVE INFERENCE STARTED')
-                        print('  ' + '-' * 50)
-                        
-                elif current_state[0] == STATE_TEST_INIT_EMPTY:
-                    test_active.set()
-                    left = max(0, 5 - int(elapsed))
-                    print(f'\r  TEST: Leave the room. Starting EMPTY test in {left}s...   ', end='', flush=True)
-                    if elapsed >= 5:
-                        print()
-                        prediction_buffer.clear()
-                        current_state[0] = STATE_TEST_EMPTY
-                        state_start = now
-                        logger.info('STATE -> TEST_EMPTY')
-                        continue
-                
-                elif current_state[0] == STATE_TEST_INIT_WALK:
-                    left = max(0, 5 - int(elapsed))
-                    print(f'\r  TEST: Start walking. Starting WALK test in {left}s...   ', end='', flush=True)
-                    if elapsed >= 5:
-                        print()
-                        prediction_buffer.clear()
-                        current_state[0] = STATE_TEST_WALK
-                        state_start = now
-                        logger.info('STATE -> TEST_WALK')
-                        continue
-                        
-                elif current_state[0] == STATE_TEST_COMPLETE:
-                    if not getattr(cli_args, '_report_generated', False):
-                        logger.info('STATE -> TEST_COMPLETE')
-                        print('\n  CONTROLLED TEST COMPLETE. SAVING METRICS...')
-                        
-                        import analyze_logs
-                        res_dir = Path(__file__).parent / 'results' / f"test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                        res_dir.mkdir(parents=True, exist_ok=True)
-                        summary_md, _ = analyze_logs.generate_report_from_log(log_file)
-                        with open(res_dir / 'summary.md', 'w') as f:
-                            f.write(summary_md)
-                        logger.info(f"Test metrics saved to {res_dir}")
-                        print(f"\n--- TEST METRICS ---\n{summary_md}\n--------------------\n")
-                        cli_args._report_generated = True
-                        break
+                    current_state[0] = STATE_INFERENCE
+                    state_start = now
+                    logger.info('STATE -> INFERENCE')
+                    print('\n  LIVE INFERENCE STARTED')
+                    print('  ' + '-' * 50)
 
-                if current_state[0] in (STATE_INFERENCE, STATE_TEST_EMPTY, STATE_TEST_WALK):
-                    if current_state[0] == STATE_TEST_EMPTY:
-                        left = max(0, test_dur_empty - int(elapsed))
-                        if elapsed >= test_dur_empty:
-                            current_state[0] = STATE_TEST_INIT_WALK
-                            state_start = now
-                            logger.info('STATE -> TEST_INIT_WALK')
-                            continue
-                    elif current_state[0] == STATE_TEST_WALK:
-                        left = max(0, test_dur_walk - int(elapsed))
-                        if elapsed >= test_dur_walk:
-                            test_active.clear()
-                            current_state[0] = STATE_TEST_COMPLETE
-                            state_start = now
-                            continue
-                            
-                    # Check duration limit only in normal inference
-                    if current_state[0] == STATE_INFERENCE and cli_args.duration > 0:
+                elif current_state[0] == STATE_INFERENCE:
+                    if cli_args.duration > 0:
                         infer_elapsed = now - state_start
                         if infer_elapsed >= cli_args.duration:
                             logger.info(f'Duration limit ({cli_args.duration}s) reached.')
@@ -1744,7 +1740,7 @@ if __name__ == '__main__':
                         if mti_energy < energy_threshold:
                             pred_idx = 0
                         else:
-                            # Confidence thresholding: only predict Walking if prob > 0.55
+                            # Confidence thresholding: only predict Walking if prob > 0.50
                             if probs[1] > WALKING_CONFIDENCE_THRESHOLD:
                                 pred_idx = 1
                             else:
@@ -1759,21 +1755,16 @@ if __name__ == '__main__':
                     votes = np.bincount(list(prediction_buffer), minlength=2)
                     debounced = int(np.argmax(votes))
 
-                    gt_label = None
-                    test_phase = None
-                    if current_state[0] in [STATE_TEST_INIT_EMPTY, STATE_TEST_EMPTY, STATE_TEST_INIT_WALK, STATE_TEST_WALK]:
-                        test_phase = STATE_NAMES.get(current_state[0])
-                        if current_state[0] == STATE_TEST_EMPTY:
-                            gt_label = "EMPTY"
-                        elif current_state[0] == STATE_TEST_WALK:
-                            gt_label = "WALKING"
+                    gt_str = mock_gt_label[0]
 
                     # Temporal CL Gate
                     if cl_cooldown[0] > 0:
                         cl_cooldown[0] -= 1
                     else:
                         reason = None
-                        if pred_idx != 0:
+                        if gt_str != 'empty':
+                            reason = "ground_truth_not_empty"
+                        elif pred_idx != 0:
                             reason = "walking_prediction"
                         elif debounced != 0:
                             reason = "debounced_walking"
@@ -1786,8 +1777,7 @@ if __name__ == '__main__':
                         
                         if is_stable_empty:
                             cl_candidates.append(imgs[0])
-                            # Require sustained low-energy period before pseudo-labeling
-                            cl_seconds_stable = len(cl_candidates) * 0.1  # 10 Hz inference approx
+                            cl_seconds_stable = len(cl_candidates) * 0.1
                             if (len(cl_candidates) >= CL_MIN_STABLE_FRAMES and
                                     cl_seconds_stable >= CL_ENERGY_STABILITY_WINDOW):
                                 with cl_queue_lock:
@@ -1800,8 +1790,6 @@ if __name__ == '__main__':
                                 logger.debug(f"[CL GATE] Rejected pending run (length {len(cl_candidates)}). Reason: {reason}")
                             cl_candidates.clear()
                     inference_count += 1
-                    
-                    
 
                     infer_data = {
                         'n': inference_count,
@@ -1813,9 +1801,9 @@ if __name__ == '__main__':
                         'energy_threshold': round(energy_threshold, 6),
                         'cl_buffer_size': len(cl_queue),
                         'pkts': packet_count[0],
-                        'ground_truth': gt_label,
-                        'test_phase': test_phase,
-                        'session_type': "synthetic_mock" if cli_args.mock else ("controlled_hardware_test" if is_test_mode else "unlabeled_live"),
+                        'truth': gt_str,
+                        'ground_truth': gt_str.upper(),
+                        'session_type': "synthetic_mock",
                         'cl_candidate_run_length': len(cl_candidates),
                         'cl_rejection_reason': reason if (cl_cooldown[0] == 0 and not is_stable_empty) else None,
                         'cl_cooldown': cl_cooldown[0],
@@ -1825,6 +1813,7 @@ if __name__ == '__main__':
                     if inference_count <= 5 or inference_count % 20 == 0:
                         label = LABEL_NAMES[debounced]
                         print(f'  [{inference_count:>5d}] {label:<10s} | '
+                              f'Truth={gt_str.upper():<8s} | '
                               f'raw={LABEL_NAMES[pred_idx]:<10s} | '
                               f'P=[{probs[0]:.2f}, {probs[1]:.2f}] | '
                               f'pkts={packet_count[0]}')
@@ -1841,6 +1830,20 @@ if __name__ == '__main__':
         if cl_thread_ref[0] is not None:
             cl_thread_ref[0].stop()
             cl_thread_ref[0].join(timeout=5)
+            
+        if inference_count > 0:
+            try:
+                import analyze_logs
+                res_dir = Path(__file__).parent / 'results' / f"test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                res_dir.mkdir(parents=True, exist_ok=True)
+                summary_md, _ = analyze_logs.generate_report_from_log(log_file)
+                with open(res_dir / 'summary.md', 'w') as f:
+                    f.write(summary_md)
+                logger.info(f"Test metrics saved to {res_dir}")
+                print(f"\n--- TEST METRICS ---\n{summary_md}\n--------------------\n")
+            except Exception as e:
+                logger.error(f"Error generating test report: {e}")
+
         uptime = time.time() - session_start
         summary = {
             'total_packets': packet_count[0],
@@ -1856,6 +1859,6 @@ if __name__ == '__main__':
     else:
         # ── GUI Mode ───────────────────────────────────────────────────
         app = QApplication(sys.argv)
-        window = Dashboard(calib_duration=calib_dur, is_test_mode=is_test_mode)
+        window = Dashboard(calib_duration=calib_dur)
         window.show()
         sys.exit(app.exec_())
